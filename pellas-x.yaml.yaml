@@ -1,0 +1,190 @@
+substitutions:
+  name: sniffer-bruleur
+  friendly_name: "Sniffer brûleur RS485"
+  baud: "115200"
+  pin_rx: GPIO16
+  pin_tx: GPIO17
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: generic
+      sram1_as_iram: true
+
+logger:
+  level: DEBUG
+
+api:
+  actions:
+    - action: envoyer_trame
+      variables:
+        trame: string
+      then:
+        - lambda: |-
+            if (!id(emission_autorisee).state) return;
+            std::vector<uint8_t> v;
+            unsigned int val = 0;
+            const char *p = trame.c_str();
+            while (*p) {
+              while (*p == ' ') p++;
+              if (!*p) break;
+              if (sscanf(p, "%2x", &val) != 1) return;
+              v.push_back((uint8_t) val);
+              while (*p && *p != ' ') p++;
+            }
+            if (!v.empty()) id(uart_bruleur).write_array(v.data(), v.size());
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+uart:
+  id: uart_bruleur
+  rx_pin: ${pin_rx}
+  tx_pin: ${pin_tx}
+  baud_rate: ${baud}
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+  rx_buffer_size: 1024
+  debug:
+    dummy_receiver: true
+    direction: BOTH
+    after:
+      timeout: 30ms
+    sequence:
+      - lambda: |-
+          static std::vector<uint8_t> rb;
+          rb.insert(rb.end(), bytes.begin(), bytes.end());
+          if (rb.size() > 2048) rb.clear();
+
+          while (rb.size() >= 3) {
+            if (rb[0] != 0x68) { rb.erase(rb.begin()); continue; }
+            uint16_t len = (uint16_t) rb[1] | ((uint16_t) rb[2] << 8);
+            if (len < 10 || len > 1000) { rb.erase(rb.begin()); continue; }
+            if (rb.size() < len) break;
+
+            uint8_t x = 0;
+            for (uint16_t i = 0; i < len - 2; i++) x ^= rb[i];
+            if (x != rb[len - 2] || rb[len - 1] != 0x16) { rb.erase(rb.begin()); continue; }
+
+            const uint8_t *f = rb.data();
+            id(nb_trames) += 1;
+
+            if (len == 332 && f[4] == 0x45) {
+              auto rd_f32 = [&](size_t off) -> float {
+                uint32_t u = (uint32_t)f[off] | ((uint32_t)f[off + 1] << 8) | ((uint32_t)f[off + 2] << 16) | ((uint32_t)f[off + 3] << 24);
+                float v; memcpy(&v, &u, 4); return v;
+              };
+              auto ok = [](float v, float lim) { return v == v && fabsf(v) < lim; };
+
+              // 1. Températures (Carte & Eau)
+              float t_eau = rd_f32(93);
+              float t_amb = rd_f32(97);
+              if (ok(t_eau, 150)) id(temp_eau).publish_state(t_eau);
+              if (ok(t_amb, 100)) id(temp_ambiante).publish_state(t_amb);
+
+              // 2. Flamme (Cellule) et État
+              float flamme = rd_f32(89);
+              if (ok(flamme, 500)) {
+                id(flamme_br).publish_state(flamme);
+                id(etat_br).publish_state(flamme > 30.0f ? "ALLUMÉ" : "ÉTEINT");
+              }
+
+              // 3. Puissance (kW)
+              float pui = rd_f32(260);
+              if (ok(pui, 1000)) id(puissance_br).publish_state(pui);
+
+              // 4. Ventilateur (%)
+              id(ventilateur_br).publish_state((float)f[248]);
+            }
+            rb.erase(rb.begin(), rb.begin() + len);
+          }
+
+globals:
+  - id: nb_trames
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+
+switch:
+  - platform: template
+    id: emission_autorisee
+    name: "Émission autorisée"
+    icon: mdi:send-lock
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
+text_sensor:
+  - platform: template
+    id: etat_br
+    name: "État du brûleur"
+    icon: mdi:fire
+  - platform: wifi_info
+    ip_address:
+      name: "IP sniffer"
+
+sensor:
+  - platform: template
+    name: "Trames valides"
+    icon: mdi:counter
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 5s
+    lambda: 'return id(nb_trames);'
+
+  - platform: template
+    id: temp_eau
+    name: "T° eau brûleur"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+    state_class: measurement
+    icon: mdi:water-thermometer
+
+  - platform: template
+    id: temp_ambiante
+    name: "T° carte brûleur"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    device_class: temperature
+    state_class: measurement
+    icon: mdi:thermometer
+
+  - platform: template
+    id: puissance_br
+    name: "Puissance brûleur"
+    unit_of_measurement: "kW"
+    accuracy_decimals: 1
+    device_class: power
+    state_class: measurement
+    icon: mdi:flash
+
+  - platform: template
+    id: ventilateur_br
+    name: "Ventilateur brûleur"
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    state_class: measurement
+    icon: mdi:fan
+
+  - platform: template
+    id: flamme_br
+    name: "Flamme brûleur"
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    state_class: measurement
+    icon: mdi:fire
+
+  - platform: wifi_signal
+    name: "WiFi sniffer"
+    update_interval: 60s
