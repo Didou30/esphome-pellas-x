@@ -1,6 +1,7 @@
 # Sniffer RS485 pour Brûleur Pellas X
 
 Ce projet permet de sniffer le bus RS485 d'un brûleur à pellets Pellas X (protocole S.Control) via un ESP32 et de remonter les données dans Home Assistant via ESPHome.
+Avec l'aide de l'IA (Claude et DeepSeek)
 
 ## Matériel
 - ESP32 (ex: ESP32 DevKit V1)
