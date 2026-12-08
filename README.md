@@ -6,7 +6,7 @@ Avec l'aide de l'IA (Claude et DeepSeek)
 ## Matériel
 - ESP32 (ex: ESP32 DevKit V1)
 - Module RS485 isolé (ex: Module d'immersion or TTL vers RS485 vers TTL, microcontrôleur à double isolation)
-     <img src="https://github.com/Didou30/esphome-pellas-x/blob/main/images/RS485.png?raw=true" width="400" alt="RS485">
+     <img src="https://github.com/Didou30/esphome-pellas-x/blob/main/images/RS485.png?raw=true" width="200" alt="RS485">
 - Connexion au bus RS485 du brûleur (A et B)
 
 ## Câblage
