@@ -13,7 +13,7 @@ Avec l'aide de l'IA (Claude et DeepSeek)
 ## Câblage
 - GPIO16 (ESP32 RX) -> TX du module RS485
 - GPIO17 (ESP32 TX) -> RX du module RS485
-- GND et 3.3V -> Alimentation du module
+- GND et 5V -> Alimentation du module
 
 ## Données décodées
 - 4 Températures (Extérieure, Fumées, Eau, Ambiante)
