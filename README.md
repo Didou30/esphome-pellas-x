@@ -8,6 +8,7 @@ Avec l'aide de l'IA (Claude et DeepSeek)
 - Module RS485 isolé (ex: Module d'immersion or TTL vers RS485 vers TTL, microcontrôleur à double isolation)
 <img src="https://github.com/Didou30/esphome-pellas-x/blob/main/images/RS485.png?raw=true" width="200" alt="RS485">
 - Connexion au bus RS485 du brûleur (A et B)
+<img src="https://github.com/Didou30/esphome-pellas-x/blob/main/images/cablage-carte%20-bruleur.png?raw=true" width="200" alt="cablage">
 
 ## Câblage
 - GPIO16 (ESP32 RX) -> TX du module RS485
