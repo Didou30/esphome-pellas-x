@@ -5,7 +5,7 @@ Avec l'aide de l'IA (Claude et DeepSeek)
 
 ## Matériel
 - ESP32 (ex: ESP32 DevKit V1)
-- Module RS485 isolé (ex: MAX485 ou équivalent 3.3V)
+- Module RS485 isolé (ex: Module d'immersion or TTL vers RS485 vers TTL, microcontrôleur à double isolation)
 - Connexion au bus RS485 du brûleur (A et B)
 
 ## Câblage
