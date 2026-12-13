@@ -1,0 +1,212 @@
+# Squelette de banc d'essai - carte brûleur DIY (Freenove ESP32-S3 WROOM)
+# SANS charge 230 V branchée : on valide d'abord les entrées et les sorties à vide.
+esphome:
+  name: carte-bruleur
+  friendly_name: Carte brûleur
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO          # le watchdog bascule 100 fois par seconde : DEBUG noierait l'UART
+# Pas de chiffrement pendant la mise au point au banc.
+# À remettre avant la mise en service :
+#   encryption:
+#     key: !secret api_key     (32 octets base64 : openssl rand -base64 32)
+api:
+  reboot_timeout: 0s   # pas de reboot si Home Assistant tombe : le brûleur doit tenir seul
+ota:
+  - platform: esphome
+    password: !secret ota_password
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s   # idem : une coupure Wi-Fi ne doit pas redémarrer la carte en pleine combustion
+
+i2c:
+  sda: GPIO8
+  scl: GPIO9
+  scan: true
+
+# ADS1115 alimenté en 3,3 V : T2 (CT4 d'origine, vis) et cellule de flamme (diviseur 1 kΩ vers 3,3 V)
+ads1115:
+  - address: 0x48
+
+# T1 chaudière : sonde DS18B20 (1-Wire, rappel 4,7 kΩ vers 3,3 V)
+one_wire:
+  - platform: gpio
+    pin: GPIO17
+
+sensor:
+  - platform: dallas_temp
+    name: "T1 chaudière"
+    id: t1_temp
+    update_interval: 5s
+  - platform: ads1115
+    name: "T2 vis tension"
+    id: t2_v
+    multiplexer: A0_GND
+    gain: 4.096
+    update_interval: 2s
+    internal: true
+    filters:
+      - sliding_window_moving_average:
+          window_size: 5
+          send_every: 1
+  - platform: template
+    name: "T2 vis résistance"
+    id: t2_r
+    unit_of_measurement: "Ω"
+    update_interval: 2s
+    lambda: |-
+      float v = id(t2_v).state;
+      if (isnan(v) || v >= 1.95f || v <= 0.08f) return NAN;
+      return 3300.0f * v / (5.0f - v);
+  - platform: template
+    name: "T2 vis"
+    id: t2_temp
+    unit_of_measurement: "°C"
+    device_class: temperature
+    update_interval: 2s
+    lambda: |-
+      return id(t2_r).state;
+    filters:
+      # table CT4 de la notice : 815 Ω = 0 °C ... 1490 Ω = 80 °C
+      - calibrate_linear:
+          method: exact
+          datapoints:
+            - 815 -> 0
+            - 886 -> 10
+            - 961 -> 20
+            - 1000 -> 25
+            - 1040 -> 30
+            - 1122 -> 40
+            - 1209 -> 50
+            - 1299 -> 60
+            - 1392 -> 70
+            - 1490 -> 80
+  - platform: ads1115
+    name: "Cellule flamme tension"
+    multiplexer: A1_GND
+    gain: 4.096
+    update_interval: 500ms
+
+# Variateur du ventilateur : triac + détection de passage à zéro
+output:
+  - platform: ac_dimmer
+    id: ventilateur_dimmer
+    gate_pin: GPIO4
+    zero_cross_pin:
+      number: GPIO5
+      mode: INPUT
+      inverted: true
+    init_with_half_cycle: true
+    min_power: 0.20
+
+light:
+  - platform: monochromatic
+    name: "Ventilateur brûleur (FO)"
+    output: ventilateur_dimmer
+    default_transition_length: 0s
+    restore_mode: ALWAYS_OFF
+
+# Sorties relais : normalement ouvert, toujours éteint au démarrage
+switch:
+  # Impulsions watchdog (GPIO13) : le pompe de charge AC garde K0 armé tant que l'ESP32 tourne
+  - platform: gpio
+    id: watchdog_pin
+    pin: GPIO13
+    internal: true
+    restore_mode: ALWAYS_OFF
+  - platform: gpio
+    name: "K0 chaîne de sécurité"
+    id: k0
+    pin: GPIO12
+    restore_mode: ALWAYS_OFF
+  - platform: gpio
+    name: "K1 vis 1 silo (FG)"
+    id: k1
+    pin:
+      number: GPIO6
+      inverted: true      # module relais à entrées actives au niveau bas
+      mode:
+        output: true
+        open_drain: true  # au repos la broche lâche : LED d'opto franchement éteinte
+    restore_mode: ALWAYS_OFF
+  - platform: gpio
+    name: "K2 vis 2 brûleur (FH)"
+    id: k2
+    pin:
+      number: GPIO7
+      inverted: true      # module relais à entrées actives au niveau bas
+      mode:
+        output: true
+        open_drain: true  # au repos la broche lâche : LED d'opto franchement éteinte
+    restore_mode: ALWAYS_OFF
+  - platform: gpio
+    name: "K3 allumeur (I)"
+    id: k3
+    pin:
+      number: GPIO15
+      inverted: true      # module relais à entrées actives au niveau bas
+      mode:
+        output: true
+        open_drain: true  # au repos la broche lâche : LED d'opto franchement éteinte
+    restore_mode: ALWAYS_OFF
+
+binary_sensor:
+  - platform: gpio
+    name: "STB fermé"
+    id: stb_ok
+    pin:
+      number: GPIO10
+      mode: INPUT
+    filters:
+      - delayed_on_off: 100ms
+  - platform: gpio
+    name: "Demande thermostat RT"
+    pin:
+      number: GPIO11
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on_off: 500ms
+  - platform: gpio
+    name: "K0 contact retour"
+    id: k0_retour
+    pin:
+      number: GPIO14
+      mode: INPUT_PULLUP
+      inverted: true
+
+# Coupure logicielle : si le STB s'ouvre, tout le combustible et l'allumeur s'arrêtent
+interval:
+  - interval: 10ms
+    then:
+      - switch.toggle: watchdog_pin
+  # Verrouillage : si K0 retombe alors qu'il est commandé, la chaîne matérielle a agi
+  - interval: 100ms
+    then:
+      - if:
+          condition:
+            and:
+              - switch.is_on: k0
+              - binary_sensor.is_off: k0_retour
+          then:
+            - switch.turn_off: k0
+            - switch.turn_off: k1
+            - switch.turn_off: k2
+            - switch.turn_off: k3
+            - logger.log: "Chaine de securite ouverte : verrouillage"
+  - interval: 200ms
+    then:
+      - if:
+          condition:
+            binary_sensor.is_off: stb_ok
+          then:
+            - switch.turn_off: k0
+            - switch.turn_off: k1
+            - switch.turn_off: k2
+            - switch.turn_off: k3

@@ -1,0 +1,1051 @@
+# =============================================================================
+# Carte brûleur DIY Pellas X Mini - Freenove ESP32-S3 WROOM N16R8
+# Banc d'essai + MACHINE D'ÉTATS DE COMBUSTION
+#
+#   Arrêt (Stillstand) -> Allumage (Anzünden) -> Stabilisation (Stabilisierung)
+#   -> Fonctionnement (Betrieb) <-> Surveillance (Aufsicht)
+#   -> Extinction (Auslöschen) -> Arrêt
+#   + Défaut (verrouillage, réarmement manuel)   + Manuel (banc)
+#
+# ⚠ 230 V ET FLAMME. Ce logiciel n'est PAS la seule protection : le STB et la
+#   chaîne K0 (watchdog + LM393 sur T2) restent câblés en dur.
+# ⚠ Toutes les valeurs marquées « À VALIDER » sont PROVISOIRES : elles doivent
+#   être confirmées (mesure de la cellule / R3, paramètres du menu service)
+#   avant tout essai avec combustible. Premier essai sans granulés.
+# ⚠ OTA uniquement brûleur à l'arrêt : l'écriture flash fige la boucle,
+#   le watchdog retombe et K0 s'ouvre.
+# =============================================================================
+
+substitutions:
+  # ---- Limites de sécurité : fixées à la compilation, NON modifiables depuis HA ----
+  consigne_max: "65.0"          # STB à 70 °C : la consigne chaudière ne dépasse jamais 65 °C
+  t1_securite: "68.0"           # T1 >= 68 °C => défaut (avant le STB matériel à 70 °C)
+  depassement_extinction: "2.0" # en Surveillance, T1 >= consigne + 2 °C => extinction
+  t2_surchauffe: "75.0"         # À VALIDER (« Max. Brennertemperatur ») - seuil logiciel T2 vis,
+                                # doit rester SOUS le seuil LM393 matériel (80 °C provisoire)
+  flamme_seuil_v: "1.00"        # À VALIDER après mesure de la cellule et choix de R3
+  flamme_tension_basse: "true"  # À VALIDER : "true" si la tension BAISSE quand la flamme éclaire
+                                # (photorésistance en bas du pont R3), "false" sinon
+  perte_flamme_s: "30"          # À VALIDER : absence de flamme tolérée en marche avant défaut (s)
+  nb_tentatives: "2"            # tentatives d'allumage avant défaut (la 2e SANS nouvelle dose)
+  k0_delai_ms: "1000"           # délai max entre commande K0 et retour du contact
+  retard_vis2_on: "1.0"         # vis 2 démarre 1 s après la vis 1 (relevé sur la carte d'origine)
+  retard_vis2_off: "2.0"        # vis 2 s'arrête 2 s après la vis 1 (relevé sur la carte d'origine)
+
+esphome:
+  name: carte-bruleur
+  friendly_name: Carte brûleur
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO          # le watchdog bascule 100 fois par seconde : DEBUG noierait l'UART
+
+# Pas de chiffrement pendant la mise au point au banc.
+# À remettre avant la mise en service :
+#   encryption:
+#     key: !secret api_key     (32 octets base64 : openssl rand -base64 32)
+api:
+  reboot_timeout: 0s   # pas de reboot si Home Assistant tombe : le brûleur doit tenir seul
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s   # idem : une coupure Wi-Fi ne doit pas redémarrer la carte en pleine combustion
+
+i2c:
+  sda: GPIO8
+  scl: GPIO9
+  scan: true
+
+ads1115:
+  - address: 0x48
+
+one_wire:
+  - platform: gpio
+    pin: GPIO17
+
+# -----------------------------------------------------------------------------
+# Variables internes de la machine d'états
+# -----------------------------------------------------------------------------
+globals:
+  # 0 Arrêt, 1 Allumage, 2 Stabilisation, 3 Fonctionnement, 4 Surveillance,
+  # 5 Extinction, 6 Défaut, 7 Manuel
+  - id: etat_bruleur
+    type: int
+    restore_value: no
+    initial_value: "5"
+  # Code du défaut verrouillé. MÉMORISÉ en flash : un verrouillage survit à une
+  # coupure de courant, comme sur la carte d'origine. 0 = aucun.
+  - id: code_defaut
+    type: int
+    restore_value: yes
+    initial_value: "0"
+  - id: machine_initialisee
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: sous_etape
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: t_entree_etat
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: t_sous_etape
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: t_absence_flamme
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: t_k0_manquant
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: t_k0_colle
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: k0_voulu
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: tentatives
+    type: int
+    restore_value: no
+    initial_value: "0"
+  - id: extinction_vidage        # true : la vis 2 vide le conduit en début d'extinction
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: demande_rearmement
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: commande_interne         # true pendant qu'une commande vient de la machine
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+# -----------------------------------------------------------------------------
+# Mesures
+# -----------------------------------------------------------------------------
+sensor:
+  - platform: dallas_temp
+    name: "T1 chaudière"
+    id: t1_temp
+    update_interval: 5s
+  - platform: ads1115
+    name: "T2 vis tension"
+    id: t2_v
+    multiplexer: A0_GND
+    gain: 4.096
+    update_interval: 2s
+    internal: true
+    filters:
+      - sliding_window_moving_average:
+          window_size: 5
+          send_every: 1
+  - platform: template
+    name: "T2 vis résistance"
+    id: t2_r
+    unit_of_measurement: "Ω"
+    update_interval: 2s
+    lambda: |-
+      float v = id(t2_v).state;
+      if (isnan(v) || v >= 1.95f || v <= 0.08f) return NAN;
+      return 3300.0f * v / (5.0f - v);
+  - platform: template
+    name: "T2 vis"
+    id: t2_temp
+    unit_of_measurement: "°C"
+    device_class: temperature
+    update_interval: 2s
+    lambda: |-
+      return id(t2_r).state;
+    filters:
+      # table CT4 de la notice : 815 Ω = 0 °C ... 1490 Ω = 80 °C
+      - calibrate_linear:
+          method: exact
+          datapoints:
+            - 815 -> 0
+            - 886 -> 10
+            - 961 -> 20
+            - 1000 -> 25
+            - 1040 -> 30
+            - 1122 -> 40
+            - 1209 -> 50
+            - 1299 -> 60
+            - 1392 -> 70
+            - 1490 -> 80
+  - platform: ads1115
+    name: "Cellule flamme tension"
+    id: flamme_v
+    multiplexer: A1_GND
+    gain: 4.096
+    update_interval: 500ms
+
+  # Puissance calculée par la machine (0 hors combustion)
+  - platform: template
+    name: "Puissance demandée"
+    id: puissance_demandee
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    state_class: measurement
+    icon: mdi:fire-circle
+
+# -----------------------------------------------------------------------------
+# Variateur du ventilateur : triac + détection de passage à zéro
+# -----------------------------------------------------------------------------
+output:
+  - platform: ac_dimmer
+    id: ventilateur_dimmer
+    gate_pin: GPIO4
+    zero_cross_pin:
+      number: GPIO5
+      mode: INPUT
+      inverted: true
+    init_with_half_cycle: true
+    min_power: 0.20
+
+light:
+  - platform: monochromatic
+    name: "Ventilateur brûleur (FO)"
+    id: ventilateur
+    output: ventilateur_dimmer
+    default_transition_length: 0s
+    restore_mode: ALWAYS_OFF
+
+# -----------------------------------------------------------------------------
+# Sorties relais : normalement ouvert, toujours éteint au démarrage.
+# Hors mode Manuel, une commande venue de Home Assistant est refusée :
+# seule la machine d'états pilote K0..K3.
+# -----------------------------------------------------------------------------
+switch:
+  # Impulsions watchdog (GPIO13) : la pompe de charge garde K0 armé tant que l'ESP32 tourne
+  - platform: gpio
+    id: watchdog_pin
+    pin: GPIO13
+    internal: true
+    restore_mode: ALWAYS_OFF
+  - platform: gpio
+    name: "K0 chaîne de sécurité"
+    id: k0
+    pin: GPIO12
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - if:
+          condition:
+            lambda: 'return !id(commande_interne) && id(etat_bruleur) != 7;'
+          then:
+            - switch.turn_off: k0
+            - logger.log:
+                level: WARN
+                format: "K0 : commande manuelle refusée hors mode Manuel"
+  - platform: gpio
+    name: "K1 vis 1 silo (FG)"
+    id: k1
+    pin:
+      number: GPIO6
+      inverted: true      # module relais à entrées actives au niveau bas
+      mode:
+        output: true
+        open_drain: true  # au repos la broche lâche : LED d'opto franchement éteinte
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - if:
+          condition:
+            lambda: 'return !id(commande_interne) && id(etat_bruleur) != 7;'
+          then:
+            - switch.turn_off: k1
+            - logger.log:
+                level: WARN
+                format: "K1 : commande manuelle refusée hors mode Manuel"
+  - platform: gpio
+    name: "K2 vis 2 brûleur (FH)"
+    id: k2
+    pin:
+      number: GPIO7
+      inverted: true
+      mode:
+        output: true
+        open_drain: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - if:
+          condition:
+            lambda: 'return !id(commande_interne) && id(etat_bruleur) != 7;'
+          then:
+            - switch.turn_off: k2
+            - logger.log:
+                level: WARN
+                format: "K2 : commande manuelle refusée hors mode Manuel"
+  - platform: gpio
+    name: "K3 allumeur (I)"
+    id: k3
+    pin:
+      number: GPIO15
+      inverted: true
+      mode:
+        output: true
+        open_drain: true
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - if:
+          condition:
+            lambda: 'return !id(commande_interne) && id(etat_bruleur) != 7;'
+          then:
+            - switch.turn_off: k3
+            - logger.log:
+                level: WARN
+                format: "K3 : commande manuelle refusée hors mode Manuel"
+
+  # ---- Commandes de la machine ----
+  - platform: template
+    name: "Brûleur autorisé"
+    id: sw_autorise
+    icon: mdi:fire
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - platform: template
+    name: "Demande par thermostat RT"
+    id: sw_rt_requis
+    icon: mdi:thermostat
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    name: "Mode manuel (banc)"
+    id: sw_manuel
+    icon: mdi:hand-back-right
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
+button:
+  - platform: template
+    name: "Réarmement défaut"
+    icon: mdi:restart-alert
+    on_press:
+      - lambda: 'id(demande_rearmement) = true;'
+
+binary_sensor:
+  - platform: gpio
+    name: "STB fermé"
+    id: stb_ok
+    pin:
+      number: GPIO10
+      mode: INPUT
+    filters:
+      - delayed_on_off: 100ms
+  - platform: gpio
+    name: "Demande thermostat RT"
+    id: rt_demande
+    pin:
+      number: GPIO11
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on_off: 500ms
+  - platform: gpio
+    name: "K0 contact retour"
+    id: k0_retour
+    pin:
+      number: GPIO14
+      mode: INPUT_PULLUP
+      inverted: true
+  # Détection de flamme : À VALIDER (seuil et sens en substitutions)
+  - platform: template
+    name: "Flamme détectée"
+    id: flamme_detectee
+    device_class: light
+    lambda: |-
+      const float v = id(flamme_v).state;
+      if (std::isnan(v)) return false;   // mesure absente = pas de flamme (sens sûr en marche)
+      return ${flamme_tension_basse} ? (v < ${flamme_seuil_v}) : (v > ${flamme_seuil_v});
+    filters:
+      - delayed_on: 5s
+      - delayed_off: 3s
+  - platform: template
+    name: "Défaut brûleur"
+    device_class: problem
+    lambda: 'return id(code_defaut) != 0;'
+
+text_sensor:
+  - platform: template
+    name: "État combustion"
+    id: txt_etat
+    icon: mdi:state-machine
+  - platform: template
+    name: "Détail combustion"
+    id: txt_detail
+    icon: mdi:information-outline
+  - platform: template
+    name: "Défaut combustion"
+    id: txt_defaut
+    icon: mdi:alert
+
+# -----------------------------------------------------------------------------
+# Réglages du procédé (modifiables depuis HA, bornés, mémorisés).
+# Valeurs initiales PROVISOIRES - À VALIDER avec le menu service d'origine.
+# -----------------------------------------------------------------------------
+number:
+  - platform: template
+    name: "Consigne chaudière"
+    id: n_consigne
+    unit_of_measurement: "°C"
+    min_value: 40
+    max_value: ${consigne_max}   # plafond dur 65 °C (STB 70 °C), re-plafonné dans le code
+    step: 1
+    initial_value: 60
+    optimistic: true
+    restore_value: true
+    mode: box
+    icon: mdi:thermometer-water
+  - platform: template
+    name: "Hystérésis redémarrage"
+    id: n_hysteresis
+    unit_of_measurement: "°C"
+    min_value: 2
+    max_value: 10
+    step: 0.5
+    initial_value: 5
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Bande de modulation"
+    id: n_bande
+    unit_of_measurement: "°C"
+    min_value: 2
+    max_value: 15
+    step: 0.5
+    initial_value: 5
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Puissance mini"
+    id: n_p_min
+    unit_of_measurement: "%"
+    min_value: 10
+    max_value: 100
+    step: 1
+    initial_value: 30
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Puissance maxi"
+    id: n_p_max
+    unit_of_measurement: "%"
+    min_value: 10
+    max_value: 100
+    step: 1
+    initial_value: 100
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Puissance stabilisation"
+    id: n_p_stab
+    unit_of_measurement: "%"
+    min_value: 10
+    max_value: 100
+    step: 1
+    initial_value: 40
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Puissance surveillance"
+    id: n_p_surv
+    unit_of_measurement: "%"
+    min_value: 5
+    max_value: 30
+    step: 1
+    initial_value: 10
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Cycle vis"
+    id: n_cycle_vis
+    unit_of_measurement: "s"
+    min_value: 10
+    max_value: 60
+    step: 1
+    initial_value: 20
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Temps vis à 100 %"            # À VALIDER (paramètre de service d'origine)
+    id: n_vis_100
+    unit_of_measurement: "s"
+    min_value: 1
+    max_value: 50
+    step: 0.5
+    initial_value: 8
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Ventilateur mini"
+    id: n_vent_min
+    unit_of_measurement: "%"
+    min_value: 20
+    max_value: 100
+    step: 1
+    initial_value: 35
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Ventilateur à 100 %"          # À VALIDER (paramètre de service d'origine)
+    id: n_vent_100
+    unit_of_measurement: "%"
+    min_value: 20
+    max_value: 100
+    step: 1
+    initial_value: 80
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Ventilateur allumage"         # À VALIDER (paramètre de service d'origine)
+    id: n_vent_allumage
+    unit_of_measurement: "%"
+    min_value: 20
+    max_value: 100
+    step: 1
+    initial_value: 30
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Ventilateur soufflage"
+    id: n_vent_soufflage
+    unit_of_measurement: "%"
+    min_value: 20
+    max_value: 100
+    step: 1
+    initial_value: 100
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Temps pré-soufflage"
+    id: n_t_presoufflage
+    unit_of_measurement: "s"
+    min_value: 0
+    max_value: 120
+    step: 1
+    initial_value: 30
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Temps dose initiale"          # À VALIDER
+    id: n_t_dose
+    unit_of_measurement: "s"
+    min_value: 0
+    max_value: 60
+    step: 1
+    initial_value: 12
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Temps de chauffe allumeur"    # À VALIDER (paramètre de service d'origine)
+    id: n_t_chauffe
+    unit_of_measurement: "s"
+    min_value: 0
+    max_value: 180
+    step: 1
+    initial_value: 60
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Temps d'allumage max"         # À VALIDER (paramètre de service d'origine)
+    id: n_t_allumage
+    unit_of_measurement: "s"
+    min_value: 60
+    max_value: 900
+    step: 10
+    initial_value: 480
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Temps de stabilisation"       # À VALIDER (paramètre de service d'origine)
+    id: n_t_stab
+    unit_of_measurement: "s"
+    min_value: 30
+    max_value: 600
+    step: 10
+    initial_value: 180
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Surveillance max"
+    id: n_t_surv
+    unit_of_measurement: "s"
+    min_value: 0
+    max_value: 3600
+    step: 30
+    initial_value: 900
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Temps vidage vis 2"           # À VALIDER
+    id: n_t_vidage
+    unit_of_measurement: "s"
+    min_value: 0
+    max_value: 60
+    step: 1
+    initial_value: 20
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Temps soufflage final"        # À VALIDER (paramètre de service d'origine)
+    id: n_t_soufflage
+    unit_of_measurement: "s"
+    min_value: 30
+    max_value: 600
+    step: 10
+    initial_value: 180
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Temps d'extinction max"       # À VALIDER (paramètre de service d'origine)
+    id: n_t_ext_max
+    unit_of_measurement: "s"
+    min_value: 300
+    max_value: 3600
+    step: 60
+    initial_value: 1200
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+  - platform: template
+    name: "Arrêt minimum"
+    id: n_t_arret_min
+    unit_of_measurement: "s"
+    min_value: 0
+    max_value: 1800
+    step: 30
+    initial_value: 120
+    optimistic: true
+    restore_value: true
+    mode: box
+    entity_category: config
+
+# -----------------------------------------------------------------------------
+# Boucles
+# -----------------------------------------------------------------------------
+interval:
+  # Watchdog : piloté par le LOGICIEL (jamais un LEDC matériel). Si la boucle
+  # se fige, la pompe de charge retombe en ~0,5 s et K0 s'ouvre.
+  - interval: 10ms
+    then:
+      - switch.toggle: watchdog_pin
+
+  # Redondance : si le STB s'ouvre, tout le combustible et l'allumeur s'arrêtent
+  # (la machine passe aussi en Défaut code 1). Le ventilateur continue.
+  - interval: 200ms
+    then:
+      - if:
+          condition:
+            binary_sensor.is_off: stb_ok
+          then:
+            - switch.turn_off: k0
+            - switch.turn_off: k1
+            - switch.turn_off: k2
+            - switch.turn_off: k3
+
+  # Verrouillage K0 en mode Manuel uniquement (hors Manuel, la machine le fait
+  # elle-même et passe en Défaut code 2). Le délai évite de couper K0 avant
+  # que le contact n'ait eu le temps de se fermer.
+  - interval: 100ms
+    then:
+      - if:
+          condition:
+            and:
+              - lambda: 'return id(etat_bruleur) == 7;'
+              - for:
+                  time: 500ms
+                  condition:
+                    and:
+                      - switch.is_on: k0
+                      - binary_sensor.is_off: k0_retour
+          then:
+            - switch.turn_off: k0
+            - switch.turn_off: k1
+            - switch.turn_off: k2
+            - switch.turn_off: k3
+            - logger.log: "Chaine de securite ouverte : verrouillage (mode manuel)"
+
+  # ===========================================================================
+  # MACHINE D'ÉTATS DE COMBUSTION - toutes les 200 ms
+  # ===========================================================================
+  - interval: 200ms
+    then:
+      - lambda: |-
+          enum : int { ARRET = 0, ALLUMAGE = 1, STABILISATION = 2, FONCTIONNEMENT = 3,
+                       SURVEILLANCE = 4, EXTINCTION = 5, DEFAUT = 6, MANUEL = 7 };
+          static const char *const NOMS[] = {
+            "Arrêt", "Allumage", "Stabilisation", "Fonctionnement",
+            "Surveillance", "Extinction", "Défaut (verrouillé)", "Manuel (banc)"};
+          static const char *const DEFAUTS[] = {
+            "Aucun", "STB ouvert", "Chaîne K0 ouverte (pas de retour)", "K0 collé (retour sans commande)",
+            "Surchauffe vis T2", "Sonde T2 hors plage", "Surchauffe chaudière T1",
+            "Sonde T1 hors service", "Échec d'allumage", "Perte de flamme",
+            "Flamme persistante après extinction", "État interne invalide"};
+          static const int NB_DEFAUTS = sizeof(DEFAUTS) / sizeof(DEFAUTS[0]);
+
+          const uint32_t now = millis();
+          int &etat = id(etat_bruleur);
+          auto ecoule = [&](uint32_t t0) -> float { return (float) (uint32_t) (now - t0) / 1000.0f; };
+
+          // ---- Premier passage : on ne redémarre JAMAIS directement en combustion ----
+          if (!id(machine_initialisee)) {
+            id(machine_initialisee) = true;
+            id(t_entree_etat) = now;
+            id(t_sous_etape) = now;
+            id(sous_etape) = 0;
+            if (id(code_defaut) < 0 || id(code_defaut) >= NB_DEFAUTS) id(code_defaut) = 0;
+            if (id(code_defaut) != 0) {
+              etat = DEFAUT;   // verrouillage mémorisé avant la coupure
+              ESP_LOGW("combustion", "Démarrage en défaut mémorisé : %s", DEFAUTS[id(code_defaut)]);
+            } else {
+              etat = EXTINCTION;   // soufflage de sécurité, sans vidage de vis
+              id(extinction_vidage) = false;
+            }
+          }
+
+          auto changer = [&](int nouvel) {
+            if (nouvel == etat) return;
+            ESP_LOGI("combustion", "%s -> %s", NOMS[etat], NOMS[nouvel]);
+            etat = nouvel;
+            id(t_entree_etat) = now;
+            id(t_sous_etape) = now;
+            id(sous_etape) = 0;
+            id(t_absence_flamme) = 0;
+          };
+          auto defaut = [&](int code) {
+            if (etat == DEFAUT) return;   // on garde la PREMIÈRE cause
+            id(code_defaut) = code;
+            ESP_LOGE("combustion", "DÉFAUT %d : %s (en %s)", code, DEFAUTS[code], NOMS[etat]);
+            changer(DEFAUT);
+          };
+          auto eteindre = [&](bool vidage) {
+            id(extinction_vidage) = vidage;
+            changer(EXTINCTION);
+          };
+
+          // ---- Entrées ----
+          const bool stb = id(stb_ok).state;
+          const bool k0_ret = id(k0_retour).state;
+          const float t1 = id(t1_temp).state;
+          const float t2 = id(t2_temp).state;
+          const bool flamme = id(flamme_detectee).state;
+          const bool t1_ok = !std::isnan(t1) && t1 > -10.0f && t1 < 110.0f;
+          const bool t2_ok = !std::isnan(t2) && t2 > -10.0f;
+          const float consigne = std::min(id(n_consigne).state, (float) ${consigne_max});
+          const float hyst = id(n_hysteresis).state;
+          const bool demande = id(sw_autorise).state && (!id(sw_rt_requis).state || id(rt_demande).state);
+          const bool en_marche = etat >= ALLUMAGE && etat <= SURVEILLANCE;
+
+          // ---- Réarmement demandé depuis HA ----
+          if (id(demande_rearmement)) {
+            id(demande_rearmement) = false;
+            if (etat == DEFAUT) {
+              const char *refus = nullptr;
+              if (!stb) refus = "STB ouvert";
+              else if (k0_ret) refus = "retour K0 présent (K0 collé ?)";
+              else if (!t2_ok || t2 >= ${t2_surchauffe} - 5.0f) refus = "T2 invalide ou trop chaude";
+              else if (!t1_ok || t1 >= ${t1_securite} - 3.0f) refus = "T1 invalide ou trop chaude";
+              if (refus != nullptr) {
+                ESP_LOGW("combustion", "Réarmement refusé : %s", refus);
+              } else {
+                ESP_LOGW("combustion", "Réarmement du défaut : %s", DEFAUTS[id(code_defaut)]);
+                id(code_defaut) = 0;
+                id(tentatives) = 0;
+                eteindre(false);   // soufflage de sécurité avant de revenir à l'Arrêt
+              }
+            }
+          }
+
+          // ---- Sécurités communes (tous états) ----
+          if (etat != DEFAUT) {
+            if (!stb) defaut(1);
+            else if (t2_ok && t2 >= ${t2_surchauffe}) defaut(4);
+            else if (t1_ok && t1 >= ${t1_securite}) defaut(6);
+            else if (en_marche && !t2_ok) defaut(5);
+            else if (en_marche && !t1_ok) defaut(7);
+          }
+          // ---- Surveillance de K0 (hors Manuel) ----
+          if (etat != MANUEL && etat != DEFAUT) {
+            if (id(k0_voulu) && !k0_ret) {
+              if (id(t_k0_manquant) == 0) id(t_k0_manquant) = now | 1;
+              else if ((uint32_t) (now - id(t_k0_manquant)) > ${k0_delai_ms}) defaut(2);
+            } else {
+              id(t_k0_manquant) = 0;
+            }
+            if (!id(k0_voulu) && k0_ret) {
+              if (id(t_k0_colle) == 0) id(t_k0_colle) = now | 1;
+              else if ((uint32_t) (now - id(t_k0_colle)) > 2000) defaut(3);
+            } else {
+              id(t_k0_colle) = 0;
+            }
+          }
+
+          // ---- Sorties voulues (tout coupé par défaut) ----
+          bool w_k0 = false, w_v1 = false, w_v2 = false, w_all = false;
+          float vent = 0.0f, puissance = 0.0f;
+          std::string detail;
+          const int etat_debut = etat;
+          const float t_etat = ecoule(id(t_entree_etat));
+          const float t_sous = ecoule(id(t_sous_etape));
+
+          auto sous = [&](int s) { id(sous_etape) = s; id(t_sous_etape) = now; };
+          auto vent_pour = [&](float p) {
+            return id(n_vent_min).state + (id(n_vent_100).state - id(n_vent_min).state) * p / 100.0f;
+          };
+          // Cycle des vis : vis 1 pendant t_on, vis 2 de +1 s à t_on + 2 s
+          auto cycle_vis = [&](float p) {
+            const float periode = id(n_cycle_vis).state;
+            float t_on = id(n_vis_100).state * p / 100.0f;
+            t_on = std::min(t_on, periode - (float) ${retard_vis2_off} - 0.5f);
+            if (t_on <= 0.0f) return;
+            const float t = fmodf(ecoule(id(t_entree_etat)), periode);
+            w_v1 = t < t_on;
+            w_v2 = t >= ${retard_vis2_on} && t < t_on + ${retard_vis2_off};
+          };
+          auto surveiller_flamme = [&]() {
+            if (flamme) { id(t_absence_flamme) = 0; return; }
+            if (id(t_absence_flamme) == 0) id(t_absence_flamme) = now | 1;
+            else if ((uint32_t) (now - id(t_absence_flamme)) > ${perte_flamme_s} * 1000UL) defaut(9);
+          };
+
+          switch (etat) {
+            // ------------------------------------------------------------ ARRÊT
+            case ARRET: {
+              id(tentatives) = 0;
+              if (id(sw_manuel).state) { changer(MANUEL); break; }
+              const char *bloque = nullptr;
+              if (!id(sw_autorise).state) bloque = "Brûleur non autorisé";
+              else if (!demande) bloque = "Pas de demande du thermostat RT";
+              else if (!t1_ok) bloque = "Démarrage bloqué : sonde T1 invalide";
+              else if (!t2_ok) bloque = "Démarrage bloqué : sonde T2 invalide";
+              else if (k0_ret) bloque = "Démarrage bloqué : retour K0 présent";
+              else if (t1 > consigne - hyst) bloque = "Température atteinte";
+              else if (t_etat < id(n_t_arret_min).state) bloque = "Temporisation anti-court-cycle";
+              detail = bloque != nullptr ? bloque : "Démarrage";
+              if (bloque == nullptr) changer(ALLUMAGE);
+              break;
+            }
+            // --------------------------------------------------------- ALLUMAGE
+            case ALLUMAGE: {
+              if (!demande) { eteindre(id(sous_etape) >= 2); break; }
+              w_k0 = true;
+              switch (id(sous_etape)) {
+                case 0:   // armement de K0 (le délai max est surveillé plus haut)
+                  detail = "Armement K0";
+                  if (k0_ret) sous(1);
+                  break;
+                case 1:   // pré-soufflage
+                  detail = "Pré-soufflage";
+                  vent = id(n_vent_soufflage).state;
+                  if (t_sous >= id(n_t_presoufflage).state) sous(id(tentatives) == 0 ? 2 : 3);
+                  break;
+                case 2: { // dose initiale (première tentative seulement)
+                  detail = "Dose initiale";
+                  const float dose = id(n_t_dose).state;
+                  w_v1 = t_sous < dose;
+                  w_v2 = t_sous >= ${retard_vis2_on} && t_sous < dose + ${retard_vis2_off};
+                  if (t_sous >= dose + ${retard_vis2_off}) sous(3);
+                  break;
+                }
+                case 3:   // chauffe de l'allumeur, ventilateur arrêté
+                  detail = "Chauffe allumeur";
+                  w_all = true;
+                  if (flamme) changer(STABILISATION);
+                  else if (t_sous >= id(n_t_chauffe).state) sous(4);
+                  break;
+                default:  // allumeur + ventilateur d'allumage, attente de la flamme
+                  detail = "Attente flamme (tentative " + to_string(id(tentatives) + 1) + "/" + to_string(${nb_tentatives}) + ")";
+                  w_all = true;
+                  vent = id(n_vent_allumage).state;
+                  if (flamme) {
+                    changer(STABILISATION);
+                  } else if (t_sous >= id(n_t_allumage).state) {
+                    id(tentatives) += 1;
+                    if (id(tentatives) >= ${nb_tentatives}) {
+                      defaut(8);
+                    } else {
+                      ESP_LOGW("combustion", "Pas de flamme : nouvelle tentative SANS nouvelle dose");
+                      sous(1);
+                    }
+                  }
+                  break;
+              }
+              break;
+            }
+            // ---------------------------------------------------- STABILISATION
+            case STABILISATION: {
+              w_k0 = true;
+              puissance = id(n_p_stab).state;
+              cycle_vis(puissance);
+              vent = vent_pour(puissance);
+              detail = "Stabilisation";
+              surveiller_flamme();
+              if (!demande) eteindre(true);
+              else if (t_etat >= id(n_t_stab).state)
+                changer(t1 >= consigne ? SURVEILLANCE : FONCTIONNEMENT);
+              break;
+            }
+            // --------------------------------------------------- FONCTIONNEMENT
+            case FONCTIONNEMENT: {
+              w_k0 = true;
+              const float p_min = id(n_p_min).state;
+              const float p_max = std::max(id(n_p_max).state, p_min);
+              float x = (consigne - t1) / std::max(id(n_bande).state, 0.5f);
+              x = std::max(0.0f, std::min(1.0f, x));
+              puissance = p_min + (p_max - p_min) * x;
+              cycle_vis(puissance);
+              vent = vent_pour(puissance);
+              detail = "Modulation";
+              surveiller_flamme();
+              if (!demande) eteindre(true);
+              else if (t1 >= consigne) changer(SURVEILLANCE);
+              break;
+            }
+            // ----------------------------------------------------- SURVEILLANCE
+            case SURVEILLANCE: {
+              w_k0 = true;
+              puissance = id(n_p_surv).state;
+              cycle_vis(puissance);
+              vent = id(n_vent_min).state;
+              detail = "Maintien de braise";
+              surveiller_flamme();
+              if (!demande) eteindre(true);
+              else if (t1 >= consigne + ${depassement_extinction}) eteindre(true);
+              else if (t_etat >= id(n_t_surv).state) eteindre(true);
+              else if (t1 <= consigne - hyst) changer(FONCTIONNEMENT);
+              break;
+            }
+            // ------------------------------------------------------- EXTINCTION
+            case EXTINCTION: {
+              // vis 1 arrêtée ; vis 2 seule vide le conduit (si demandé) ; soufflage
+              const bool vidage = id(extinction_vidage) && t_etat < id(n_t_vidage).state;
+              w_k0 = vidage;
+              w_v2 = vidage;
+              vent = id(n_vent_soufflage).state;
+              detail = vidage ? "Vidage vis 2 + soufflage" : (flamme ? "Soufflage (flamme encore vue)" : "Soufflage");
+              if (t_etat >= id(n_t_soufflage).state && !flamme) changer(ARRET);
+              else if (t_etat >= id(n_t_ext_max).state) defaut(10);
+              break;
+            }
+            // ----------------------------------------------------------- DÉFAUT
+            case DEFAUT: {
+              // combustible, allumeur et K0 coupés ; post-ventilation limitée
+              detail = std::string("Réarmement manuel requis : ") + DEFAUTS[id(code_defaut)];
+              if (t_etat < id(n_t_soufflage).state || (flamme && t_etat < id(n_t_ext_max).state))
+                vent = id(n_vent_soufflage).state;
+              break;
+            }
+            // ----------------------------------------------------------- MANUEL
+            case MANUEL: {
+              detail = "Commandes manuelles depuis HA (sécurités STB/T1/T2 actives)";
+              if (!id(sw_manuel).state) changer(ARRET);
+              break;
+            }
+            default:
+              defaut(11);   // état inconnu : ne doit jamais arriver
+              break;
+          }
+
+          // Changement d'état pendant ce passage : aucun combustible ni allumeur ce tour-ci
+          if (etat != etat_debut) {
+            w_v1 = w_v2 = w_all = false;
+            if (etat == DEFAUT || etat == ARRET || etat == MANUEL) { w_k0 = false; vent = 0.0f; puissance = 0.0f; }
+          }
+
+          // ---- Application des sorties ----
+          if (etat == MANUEL && etat_debut == MANUEL) {
+            id(k0_voulu) = id(k0).state;   // l'utilisateur pilote (le banc)
+          } else {
+            w_k0 = w_k0 && stb;
+            const bool alim = w_k0 && k0_ret;   // combustible et allumeur seulement si K0 confirmé
+            auto sortie = [&](esphome::switch_::Switch *sw, bool on) {
+              if (sw->state == on) return;
+              id(commande_interne) = true;
+              if (on) sw->turn_on(); else sw->turn_off();
+              id(commande_interne) = false;
+            };
+            // coupures d'abord, armement ensuite
+            sortie(id(k1), w_v1 && alim);
+            sortie(id(k2), w_v2 && alim);
+            sortie(id(k3), w_all && alim);
+            sortie(id(k0), w_k0);
+            id(k0_voulu) = w_k0;
+
+            const bool v_on = vent > 0.5f;
+            const float b = std::max(0.0f, std::min(1.0f, vent / 100.0f));
+            auto &cv = id(ventilateur).current_values;
+            if (cv.is_on() != v_on || (v_on && fabsf(cv.get_brightness() - b) > 0.01f)) {
+              auto call = id(ventilateur).make_call();
+              call.set_state(v_on);
+              if (v_on) call.set_brightness(b);
+              call.set_transition_length(0);
+              call.perform();
+            }
+          }
+
+          // ---- Publications (uniquement sur changement) ----
+          const std::string s_etat = NOMS[etat];
+          if (id(txt_etat).state != s_etat) id(txt_etat).publish_state(s_etat);
+          if (id(txt_detail).state != detail) id(txt_detail).publish_state(detail);
+          const std::string s_def = DEFAUTS[id(code_defaut)];
+          if (id(txt_defaut).state != s_def) id(txt_defaut).publish_state(s_def);
+          const float p_pub = (etat == MANUEL) ? 0.0f : puissance;
+          if (std::isnan(id(puissance_demandee).state) || fabsf(id(puissance_demandee).state - p_pub) >= 1.0f)
+            id(puissance_demandee).publish_state(p_pub);

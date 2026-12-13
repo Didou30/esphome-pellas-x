@@ -1,0 +1,34 @@
+name: Carte brûleur - vérifications
+
+on:
+  push:
+    paths: ["carte-bruleur/**", "tests/**", ".github/workflows/carte-bruleur.yml"]
+  pull_request:
+    paths: ["carte-bruleur/**", "tests/**", ".github/workflows/carte-bruleur.yml"]
+
+jobs:
+  simulation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Simulation PC de la machine d'états
+        working-directory: tests
+        run: |
+          python3 extraire_lambda.py ../carte-bruleur/carte-bruleur.yaml machine_gen.inc
+          g++ -std=c++17 -Wall -Wextra -Werror -I. simulation.cpp -o simulation
+          ./simulation
+
+  esphome:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validation et compilation ESPHome (secrets factices)
+        working-directory: carte-bruleur
+        run: |
+          pip install esphome
+          printf 'wifi_ssid: "ci"\nwifi_password: "ci-ci-ci"\nota_password: "ci"\n' > secrets.yaml
+          esphome config carte-bruleur.yaml
+          esphome compile carte-bruleur.yaml
