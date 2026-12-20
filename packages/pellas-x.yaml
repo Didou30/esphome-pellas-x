@@ -1,0 +1,138 @@
+# Paquet réutilisable : bus UART, composant pellas_x et capteurs dérivés.
+# À inclure depuis un YAML d'appareil :
+#
+# packages:
+#   pellas_x: github://Didou30/esphome-pellas-x/packages/pellas-x.yaml@main
+#
+# Les substitutions ci-dessous sont des valeurs par défaut : celles du fichier
+# principal sont prioritaires.
+
+substitutions:
+  pellas_rx: GPIO16
+  pellas_tx: GPIO17
+  pellas_ref: main
+  pellas_seuil_flamme: "30"
+  pellas_pci: "4.8"          # kWh par kg de granulés
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/Didou30/esphome-pellas-x
+      ref: ${pellas_ref}
+    components: [pellas_x]
+    refresh: 1d
+
+uart:
+  id: uart_bruleur
+  rx_pin: ${pellas_rx}
+  tx_pin: ${pellas_tx}
+  baud_rate: 115200
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+  rx_buffer_size: 1024
+
+pellas_x:
+  id: bruleur
+  uart_id: uart_bruleur
+  seuil_flamme: ${pellas_seuil_flamme}
+  publish_interval: 5s
+
+  temp_eau:
+    name: "T° eau brûleur"
+  temp_ct4:
+    name: "T° brûleur (CT4)"
+  flamme:
+    name: "Flamme brûleur"
+  puissance:
+    name: "Puissance brûleur"
+  ventilateur:
+    name: "Ventilateur brûleur"
+  trames:
+    name: "Trames valides"
+  vis1_runtime:
+    id: vis1_runtime
+    name: "Vis 1 temps de marche"
+  vis1:
+    id: vis1_br
+    name: "Vis 1 brûleur (marche)"
+  vis2:
+    name: "Vis 2 brûleur (marche)"
+  bougie:
+    name: "Bougie brûleur (résistance)"
+  ventilateur_marche:
+    name: "Ventilateur brûleur (marche)"
+  phase:
+    name: "Phase brûleur"
+  sorties:
+    name: "Sorties brûleur (octet 41)"
+  sorties_44:
+    name: "Sorties brûleur (octet 44)"
+  etat:
+    name: "État du brûleur"
+
+  on_parameter_change:
+    - logger.log:
+        level: WARN
+        format: "Paramètre idx %u : %u -> %u"
+        args: [index, ancienne, nouvelle]
+
+  on_screen_write:
+    - logger.log:
+        level: WARN
+        format: "Écran modifie idx %u = %u"
+        args: [index, valeur]
+
+number:
+  - platform: template
+    id: debit_vis1_kg_h
+    name: "Calibrage débit vis 1"
+    min_value: 1.0
+    max_value: 30.0
+    step: 0.1
+    initial_value: 2.5
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: "kg/h"
+    icon: mdi:screw-lag
+    mode: slider
+
+button:
+  - platform: template
+    name: "Remise à zéro du cumul vis 1"
+    icon: mdi:restart
+    entity_category: config
+    on_press:
+      - pellas_x.reset_vis1_runtime
+
+sensor:
+  - platform: template
+    id: conso_pellets_kg
+    name: "Consommation granulés"
+    unit_of_measurement: "kg"
+    accuracy_decimals: 2
+    state_class: total_increasing
+    device_class: weight
+    update_interval: 10s
+    lambda: |-
+      if (!id(vis1_runtime).has_state()) return {};
+      return id(vis1_runtime).state / 3600.0f * id(debit_vis1_kg_h).state;
+
+  - platform: template
+    name: "Énergie granulés"
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 2
+    state_class: total_increasing
+    device_class: energy
+    update_interval: 10s
+    lambda: |-
+      if (!id(conso_pellets_kg).has_state()) return {};
+      return id(conso_pellets_kg).state * ${pellas_pci}f;
+
+  - platform: template
+    name: "Débit granulés instantané"
+    unit_of_measurement: "kg/h"
+    accuracy_decimals: 1
+    state_class: measurement
+    update_interval: 5s
+    lambda: 'return id(vis1_br).state ? id(debit_vis1_kg_h).state : 0.0f;'

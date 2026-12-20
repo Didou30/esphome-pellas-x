@@ -1,0 +1,44 @@
+# Sniffer brûleur Pellas X — tout le décodage vient du composant natif pellas_x,
+# tiré du dépôt GitHub par le paquet distant ci-dessous.
+
+substitutions:
+  name: sniffer-bruleur
+  friendly_name: "Sniffer brûleur RS485"
+  pellas_rx: GPIO16
+  pellas_tx: GPIO17
+  pellas_ref: main
+
+packages:
+  pellas_x: github://Didou30/esphome-pellas-x/packages/pellas-x.yaml@${pellas_ref}
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: generic
+      sram1_as_iram: true
+
+logger:
+  level: INFO
+
+api:
+ota:
+  - platform: esphome
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+sensor:
+  - platform: wifi_signal
+    name: "WiFi sniffer"
+    update_interval: 60s
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "IP sniffer"
