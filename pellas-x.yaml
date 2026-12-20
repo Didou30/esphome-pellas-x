@@ -83,6 +83,25 @@ uart:
             id(nb_trames) += 1;
 
             if (len == 332 && f[4] == 0x45) {
+              // --- v13 : journal des octets qui changent dans la trame d'état (LECTURE SEULE) ---
+              // Ignore les floats déjà décodés (flamme 89, eau 93, CT4 97, puissance 260) qui bougent en permanence.
+              {
+                static uint8_t prev[332];
+                static bool init = false;
+                if (init) {
+                  char out[200]; int p = 0; int nb = 0;
+                  for (int i = 5; i < 330; i++) {
+                    if ((i >= 89 && i <= 100) || (i >= 260 && i <= 263)) continue;
+                    if (f[i] != prev[i] && p < 180) {
+                      p += snprintf(out + p, sizeof(out) - p, "[%d]%02X>%02X ", i, prev[i], f[i]);
+                      nb++;
+                    }
+                  }
+                  if (nb > 0) ESP_LOGI("diff", "%s", out);
+                }
+                memcpy(prev, f, 332);
+                init = true;
+              }
               auto rd_f32 = [&](size_t off) -> float {
                 uint32_t u = (uint32_t)f[off] | ((uint32_t)f[off + 1] << 8) | ((uint32_t)f[off + 2] << 16) | ((uint32_t)f[off + 3] << 24);
                 float v; memcpy(&v, &u, 4); return v;
@@ -91,7 +110,7 @@ uart:
 
               // Températures et État
               float t_eau = rd_f32(93);
-              float t_amb = rd_f32(97);
+              float t_amb = rd_f32(97);   // = sonde CT4 brûleur (confirmé écran Info 2/6, 16/12)
               if (ok(t_eau, 150)) id(temp_eau).publish_state(t_eau);
               if (ok(t_amb, 100)) id(temp_ambiante).publish_state(t_amb);
 
@@ -104,62 +123,53 @@ uart:
               if (ok(pui, 1000)) id(puissance_br).publish_state(pui);
               id(ventilateur_br).publish_state((float)f[248]);
 
-              // --- LOGIQUE DES VIS (Version Finale) ---
+              // --- LOGIQUE DES VIS (v14 : lecture directe, plus de simulation) ---
+              // Décodé le 19/12/2026 (log + écran) : f[41] bit 0x02 = vis 1 (alimentation),
+              // f[41] bit 0x04 = vis 2 (brûleur). f[44] bit 0x08 recopie la vis 2.
               int ph = f[40];
-              bool bit_vis_on = (f[44] & 0x08) != 0;
               uint32_t now = millis();
+              bool v1 = (f[41] & 0x02) != 0;
+              bool v2 = (f[41] & 0x04) != 0;
+              if (id(vis1_br).state != v1) id(vis1_br).publish_state(v1);
+              if (id(vis2_br).state != v2) id(vis2_br).publish_state(v2);
+              // v15 (log 20/12) : f[41] bit 0x10 = bougie / résistance d'allumage, bit 0x01 = ventilateur en marche
+              bool bougie = (f[41] & 0x10) != 0;
+              if (id(bougie_br).state != bougie) id(bougie_br).publish_state(bougie);
 
-              if (ph == 2 || ph == 4) {
-                // Phase Allumage ou Travail
-                if (bit_vis_on) {
-                  // DÉMARRAGE : Vis 1 ON, puis Vis 2 1s plus tard
-                  if (!id(vis1_br).state && !id(vis2_br).state) {
-                    id(vis1_br).publish_state(true);
-                    id(vis2_start_timer) = now + 1000;
-                  }
-                  if (id(vis2_start_timer) != 0 && now >= id(vis2_start_timer)) {
-                    id(vis2_br).publish_state(true);
-                    id(vis2_start_timer) = 0;
-                  }
-                  id(vis2_off_timer) = 0; // Annule un éventuel timer d'arrêt
-                } else {
-                  // ARRÊT : Vis 1 OFF immédiatement, Vis 2 2s plus tard
-                  id(vis1_br).publish_state(false);
-                  id(vis2_start_timer) = 0;
-                  if (id(vis2_br).state) {
-                    if (id(vis2_off_timer) == 0) {
-                      id(vis2_off_timer) = now + 2000;
-                    }
-                    if (now >= id(vis2_off_timer)) {
-                      id(vis2_br).publish_state(false);
-                      id(vis2_off_timer) = 0;
-                    }
-                  }
-                }
-              } else if (ph == 6) {
-                // Phase Extinction : Vis 1 OFF, Vis 2 ON
-                id(vis1_br).publish_state(false);
-                id(vis2_br).publish_state(true);
-                id(vis2_start_timer) = 0;
-                id(vis2_off_timer) = 0;
-              } else {
-                // Phase Arrêt (7) ou autre : Tout OFF
-                id(vis1_br).publish_state(false);
-                id(vis2_br).publish_state(false);
-                id(vis2_start_timer) = 0;
-                id(vis2_off_timer) = 0;
+              // --- CUMUL TEMPS VIS 1 POUR CONSOMMATION ---
+              // Si la Vis 1 tourne, on ajoute 500ms (fréquence de la boucle)
+              static uint32_t last_ms = 0;
+              uint32_t dt = (last_ms == 0) ? 0 : (now - last_ms);
+              last_ms = now;
+              if (dt > 5000) dt = 0;                         // trame manquee / redemarrage : on ignore
+              static bool v1_prec = false;                   // v14 : l'intervalle écoulé appartient à l'état PRÉCÉDENT
+              if (v1_prec) {
+                id(temps_vis1_cumule_ms) += dt;
               }
+              v1_prec = v1;
 
               // Phase (affichage)
               if (ph != last_phase) {
                 last_phase = ph;
+                // --- v12 : journal des trames brutes à chaque changement de phase (LECTURE SEULE) ---
+                {
+                  char hx[3 * 40 + 1];
+                  for (int i = 0; i < 40; i++) snprintf(hx + 3 * i, 4, "%02X ", f[30 + i]);
+                  ESP_LOGI("trame", "Phase %d | f[30..69]: %s| f[248]=%d", ph, hx, f[248]);
+                  char hx2[3 * 24 + 1];
+                  for (int i = 0; i < 24; i++) snprintf(hx2 + 3 * i, 4, "%02X ", f[240 + i]);
+                  ESP_LOGI("trame", "Phase %d | f[240..263]: %s", ph, hx2);
+                }
                 char b[24];
                 const char *nom = nullptr;
                 switch (ph) {
                   case 2: nom = "Allumage"; break;
+                  case 3: nom = "Stabilisation"; break;
                   case 4: nom = "Travail"; break;
                   case 6: nom = "Extinction"; break;
                   case 7: nom = "Arrêt"; break;
+                  case 10: nom = "Nettoyage"; break;
+                  case 1: nom = "Code 1 (échec flamme ?)"; break;
                   default: break;
                 }
                 if (nom) snprintf(b, sizeof(b), "%s", nom);
@@ -174,6 +184,37 @@ uart:
                 for (int i = 0; i < 8; i++) b[i] = (out & (0x80 >> i)) ? '1' : '0';
                 b[8] = 0;
                 id(sorties_br).publish_state(b);
+              }
+            }
+            // Table des parametres : 255 x (valeur,min,max) a partir de l'octet 10
+            if (len == 777 && f[7] == 0xE1) {
+              static uint8_t prev[777];
+              static bool have = false;
+              if (!have) {
+                ESP_LOGI("param", "Table recue (255 parametres), premier instantane memorise");
+              } else {
+                int n = 0;
+                for (int i = 0; i < 255; i++) {
+                  int o = 10 + 3 * i;
+                  if (f[o] != prev[o] || f[o + 1] != prev[o + 1] || f[o + 2] != prev[o + 2]) {
+                    ESP_LOGW("param", "idx %d (0x%02X) : %u -> %u [min %u max %u]", i, i, prev[o], f[o], f[o + 1], f[o + 2]);
+                    n++;
+                  }
+                }
+                if (n == 0) ESP_LOGI("param", "Table relue : aucun changement");
+              }
+              memcpy(prev, f, 777);
+              have = true;
+            }
+            // Commande ecran -> regulateur : modification de parametre (cmd 0x70) ou autre
+            if (len < 20 && f[3] == 0x45 && f[4] == 0x50) {
+              if (f[7] == 0x70 && len >= 13) {
+                ESP_LOGW("param", "ECRAN modifie : idx %u (0x%02X) = %u", f[9], f[9], f[10]);
+              } else {
+                std::string h;
+                char t[4];
+                for (uint16_t i = 0; i < len; i++) { snprintf(t, sizeof(t), "%02X ", f[i]); h += t; }
+                ESP_LOGI("table", "Commande ecran -> regulateur : %s", h.c_str());
               }
             }
             rb.erase(rb.begin(), rb.begin() + len);
@@ -192,6 +233,10 @@ globals:
     type: uint32_t
     restore_value: no
     initial_value: "0"
+  - id: temps_vis1_cumule_ms
+    type: uint32_t
+    restore_value: yes
+    initial_value: "0"
 
 switch:
   - platform: template
@@ -200,6 +245,21 @@ switch:
     icon: mdi:send-lock
     optimistic: true
     restore_mode: ALWAYS_OFF
+
+# --- SLIDER POUR LE DÉBIT DE LA VIS 1 ---
+number:
+  - platform: template
+    name: "Calibrage Débit Vis 1 (kg-h)"
+    id: debit_vis1_kg_h
+    min_value: 1.0
+    max_value: 30.0
+    step: 0.1
+    initial_value: 2.5
+    optimistic: true
+    restore_value: yes
+    unit_of_measurement: "kg-h"
+    icon: mdi:screw-lag
+    mode: slider
 
 binary_sensor:
   - platform: template
@@ -210,6 +270,10 @@ binary_sensor:
     id: vis2_br
     name: "Vis 2 brûleur (marche)"
     icon: mdi:screw-lag
+  - platform: template
+    id: bougie_br
+    name: "Bougie brûleur (résistance)"
+    icon: mdi:fire-circle
 
 text_sensor:
   - platform: template
@@ -248,7 +312,7 @@ sensor:
 
   - platform: template
     id: temp_ambiante
-    name: "T° carte brûleur"
+    name: "T° brûleur (CT4)"
     unit_of_measurement: "°C"
     accuracy_decimals: 1
     device_class: temperature
@@ -279,6 +343,42 @@ sensor:
     accuracy_decimals: 0
     state_class: measurement
     icon: mdi:fire
+
+  # --- CAPTEURS DE CONSOMMATION ---
+  - platform: template
+    name: "Consommation Pellets (kg)"
+    id: conso_pellets_kg
+    unit_of_measurement: "kg"
+    accuracy_decimals: 2
+    state_class: total_increasing
+    update_interval: 10s
+    lambda: |-
+      float temps_heures = id(temps_vis1_cumule_ms) / 3600000.0;
+      return temps_heures * id(debit_vis1_kg_h).state;
+
+  - platform: template
+    name: "Énergie Pellets (kWh)"
+    id: energie_pellets_kwh
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 2
+    state_class: total_increasing
+    update_interval: 10s
+    lambda: |-
+      float temps_heures = id(temps_vis1_cumule_ms) / 3600000.0;
+      float kg = temps_heures * id(debit_vis1_kg_h).state;
+      return kg * 4.8; // 4.8 kWh/kg (pouvoir calorifique moyen)
+
+  - platform: template
+    name: "Débit Pellets instantané (kg-h)"
+    unit_of_measurement: "kg/h"
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: |-
+      if (id(vis1_br).state) {
+        return id(debit_vis1_kg_h).state;
+      } else {
+        return 0.0;
+      }
 
   - platform: wifi_signal
     name: "WiFi sniffer"

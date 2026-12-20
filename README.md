@@ -20,29 +20,44 @@ Avec l'aide de l'IA (Claude et DeepSeek).
 
 ## 📊 Données décodées
 
-L'ESP32 écoute le bus RS485 en lecture seule et décode la trame principale `68 4C` (332 octets). Voici les informations extraites :
+L'ESP32 écoute le bus RS485 **en lecture seule** et décode la trame d'état (332 octets,
+`68 4C 01 …`). Détail complet du format : [PROTOCOL.md](PROTOCOL.md).
 
-| Donnée | Type | Offset | Détails / Valeur |
-|---|---|---|---|
-| **Phase de fonctionnement** | Octet | 40 | `2` = Allumage, `4` = Travail, `6` = Extinction, `7` = Arrêt |
-| **Flamme** | Float | 89 | Pourcentage de flamme (0 à 100%) |
-| **T° Eau (Chaudière)** | Float | 93 | Température de l'eau (°C) |
-| **T° Carte** | Float | 97 | Température ambiante de la carte (°C) |
-| **Puissance** | Float | 260 | Puissance de chauffe (kW) |
-| **Ventilateur** | Octet | 248 | Vitesse du ventilateur (%) |
-| **Vis 1 (Silo)** | Bit 3 (0x08) | 44 | S'allume en phase Allumage/Travail, s'éteint en Extinction |
-| **Vis 2 (Brûleur)** | Bit 3 (0x08) | 44 | S'allume 1s après la Vis 1, s'éteint 2s après elle |
+| Entité Home Assistant | Source dans la trame |
+|---|---|
+| Phase brûleur (code) / État du brûleur | octet 40 : 1 attente après échec, 2 allumage, 3 stabilisation, 4 travail, 6 extinction, 7 arrêt, 10 nettoyage |
+| Vis 1 brûleur (marche) | octet 41 bit `0x02` |
+| Vis 2 brûleur (marche) | octet 41 bit `0x04` |
+| Bougie brûleur (résistance) | octet 41 bit `0x10` |
+| Flamme brûleur | float 89 (%) |
+| T° eau brûleur | float 93 (°C) |
+| T° brûleur (CT4) | float 97 (°C) |
+| Ventilateur brûleur | octet 248 (%) |
+| Puissance brûleur | float 260 (kW) |
+| Consommation / énergie / débit pellets | calculés à partir du temps de marche de la vis 1 |
 
-## 🔄 Gestion des Vis (Séquences de démarrage et d'arrêt)
+Les vis et la bougie sont **lues directement** sur le bus (plus de simulation par temporisation).
 
-Le brûleur gère les vis avec des décalages temporels précis qui ont été reproduits dans le code ESPHome :
+## 🔄 Fonctionnement du brûleur
 
-- **Phase Allumage (2) et Travail (4)** :
-  - **Démarrage** : La Vis 1 s'allume, puis **1 seconde après**, la Vis 2 s'allume.
-  - **Arrêt** : La Vis 1 s'éteint, puis **2 secondes après**, la Vis 2 s'éteint.
-- **Phase Extinction (6)** :
-  - Seule la **Vis 2** tourne (pour vider le conduit de pellets).
-  - La Vis 1 est éteinte.
+Résumé des séquences mesurées (détail : [docs/FONCTIONNEMENT.md](docs/FONCTIONNEMENT.md)) :
+
+- **Allumage** : bougie + dose de départ (vis 1 20 s, vis 2 ~25 s), ventilateur 0 % pendant 20 s,
+  puis 30 % jusqu'à la flamme, puis 35 % pendant 35 s.
+- **Stabilisation** : 180 s. En cas de flamme trop faible : nettoyage puis nouvel allumage.
+- **Travail** : cycle de 20 s, **vis 1 puis vis 2** (jamais ensemble). La puissance (6 à 21 kW)
+  se règle sur la durée de la vis 1 ; le ventilateur suit (30 % à 6 kW, 47 % à 21 kW).
+- **Extinction** : vis 2 en continu pour vider le conduit, ventilateur 45 %, puis soufflage
+  70 % / pause en boucle (~6,5 min).
+- **Nettoyage** : ventilateur 100 % pendant 60 s, puis arrêt.
+
+Paramètres du menu service identifiés : [docs/PARAMETRES.md](docs/PARAMETRES.md).
+
+## 📝 Journaux de diagnostic
+
+Le sniffer écrit dans les journaux ESPHome (lecture seule) :
+- `[trame]` : extrait de la trame à chaque changement de phase ;
+- `[diff]` : octets qui changent d'une trame à l'autre (hors floats déjà décodés).
 
 ## ⚠️ Avertissement
 Ce code est en **lecture seule**. N'activez jamais l'émission de trames sans connaître le protocole, au risque de bloquer votre brûleur en mode sécurité.
