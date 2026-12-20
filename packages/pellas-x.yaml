@@ -1,4 +1,4 @@
-# Paquet réutilisable : bus UART, composant pellas_x et capteurs dérivés.
+# Paquet réutilisable : bus UART, composant pellas_x et toutes ses entités.
 # À inclure depuis un YAML d'appareil :
 #
 # packages:
@@ -36,40 +36,11 @@ pellas_x:
   id: bruleur
   uart_id: uart_bruleur
   seuil_flamme: ${pellas_seuil_flamme}
+  pci: ${pellas_pci}
   publish_interval: 5s
-
-  temp_eau:
-    name: "T° eau brûleur"
-  temp_ct4:
-    name: "T° brûleur (CT4)"
-  flamme:
-    name: "Flamme brûleur"
-  puissance:
-    name: "Puissance brûleur"
-  ventilateur:
-    name: "Ventilateur brûleur"
-  trames:
-    name: "Trames valides"
-  vis1_runtime:
-    id: vis1_runtime
-    name: "Vis 1 temps de marche"
-  vis1:
-    id: vis1_br
-    name: "Vis 1 brûleur (marche)"
-  vis2:
-    name: "Vis 2 brûleur (marche)"
-  bougie:
-    name: "Bougie brûleur (résistance)"
-  ventilateur_marche:
-    name: "Ventilateur brûleur (marche)"
-  phase:
-    name: "Phase brûleur"
-  sorties:
-    name: "Sorties brûleur (octet 41)"
-  sorties_44:
-    name: "Sorties brûleur (octet 44)"
-  etat:
-    name: "État du brûleur"
+  # Mettre à true pour poursuivre le décodage de la trame d'état
+  debug_octets: false
+  debug_phase: false
 
   on_parameter_change:
     - logger.log:
@@ -83,56 +54,70 @@ pellas_x:
         format: "Écran modifie idx %u = %u"
         args: [index, valeur]
 
+sensor:
+  - platform: pellas_x
+    type: temp_eau
+    name: "T° eau brûleur"
+  - platform: pellas_x
+    type: temp_ct4
+    name: "T° brûleur (CT4)"
+  - platform: pellas_x
+    type: flamme
+    name: "Flamme brûleur"
+  - platform: pellas_x
+    type: puissance
+    name: "Puissance brûleur"
+  - platform: pellas_x
+    type: ventilateur
+    name: "Ventilateur brûleur"
+  - platform: pellas_x
+    type: trames
+    name: "Trames valides"
+  - platform: pellas_x
+    type: vis1_runtime
+    name: "Vis 1 temps de marche"
+  - platform: pellas_x
+    type: conso_kg
+    name: "Consommation granulés"
+  - platform: pellas_x
+    type: energie_kwh
+    name: "Énergie granulés"
+  - platform: pellas_x
+    type: debit_instantane
+    name: "Débit granulés instantané"
+
+binary_sensor:
+  - platform: pellas_x
+    type: vis1
+    name: "Vis 1 brûleur (marche)"
+  - platform: pellas_x
+    type: vis2
+    name: "Vis 2 brûleur (marche)"
+  - platform: pellas_x
+    type: bougie
+    name: "Bougie brûleur (résistance)"
+  - platform: pellas_x
+    type: ventilateur
+    name: "Ventilateur brûleur (marche)"
+
+text_sensor:
+  - platform: pellas_x
+    type: phase
+    name: "Phase brûleur"
+  - platform: pellas_x
+    type: sorties
+    name: "Sorties brûleur (octet 41)"
+  - platform: pellas_x
+    type: sorties_44
+    name: "Sorties brûleur (octet 44)"
+  - platform: pellas_x
+    type: etat
+    name: "État du brûleur"
+
 number:
-  - platform: template
-    id: debit_vis1_kg_h
+  - platform: pellas_x
     name: "Calibrage débit vis 1"
-    min_value: 1.0
-    max_value: 30.0
-    step: 0.1
-    initial_value: 2.5
-    optimistic: true
-    restore_value: true
-    unit_of_measurement: "kg/h"
-    icon: mdi:screw-lag
-    mode: slider
 
 button:
-  - platform: template
+  - platform: pellas_x
     name: "Remise à zéro du cumul vis 1"
-    icon: mdi:restart
-    entity_category: config
-    on_press:
-      - pellas_x.reset_vis1_runtime
-
-sensor:
-  - platform: template
-    id: conso_pellets_kg
-    name: "Consommation granulés"
-    unit_of_measurement: "kg"
-    accuracy_decimals: 2
-    state_class: total_increasing
-    device_class: weight
-    update_interval: 10s
-    lambda: |-
-      if (!id(vis1_runtime).has_state()) return {};
-      return id(vis1_runtime).state / 3600.0f * id(debit_vis1_kg_h).state;
-
-  - platform: template
-    name: "Énergie granulés"
-    unit_of_measurement: "kWh"
-    accuracy_decimals: 2
-    state_class: total_increasing
-    device_class: energy
-    update_interval: 10s
-    lambda: |-
-      if (!id(conso_pellets_kg).has_state()) return {};
-      return id(conso_pellets_kg).state * ${pellas_pci}f;
-
-  - platform: template
-    name: "Débit granulés instantané"
-    unit_of_measurement: "kg/h"
-    accuracy_decimals: 1
-    state_class: measurement
-    update_interval: 5s
-    lambda: 'return id(vis1_br).state ? id(debit_vis1_kg_h).state : 0.0f;'

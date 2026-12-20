@@ -1,4 +1,7 @@
 #include "pellas_x.h"
+#include "sensor/pellas_x_sensor.h"
+#include "binary_sensor/pellas_x_binary_sensor.h"
+#include "text_sensor/pellas_x_text_sensor.h"
 #include "esphome/core/log.h"
 #include <cstring>
 #include <cstdio>
@@ -23,6 +26,7 @@ void PellasX::setup() {
 void PellasX::dump_config() {
   ESP_LOGCONFIG(TAG, "Brûleur Pellas X (écoute RS485) :");
   ESP_LOGCONFIG(TAG, "  Seuil de flamme : %.0f %%", this->seuil_flamme_);
+  ESP_LOGCONFIG(TAG, "  Pouvoir calorifique : %.2f kWh/kg", this->pci_);
   ESP_LOGCONFIG(TAG, "  Cumul de marche de la vis 1 restauré : %u s", this->vis1_runtime_ms_ / 1000);
   ESP_LOGCONFIG(TAG, "  Journal des octets qui changent : %s", YESNO(this->debug_octets_));
   ESP_LOGCONFIG(TAG, "  Vidage de trame au changement de phase : %s", YESNO(this->debug_phase_));
@@ -35,6 +39,39 @@ void PellasX::loop() {
   this->accumulate_runtime_();
   this->publish_counters_();
 }
+
+// --- Distribution vers les entités filles ----------------------------------
+
+void PellasX::publish_sensor_(PellasXSensorType type, float value) {
+  PellasXSensor *s = this->sensors_[type];
+  if (s != nullptr)
+    s->publish_state(value);
+}
+
+void PellasX::publish_binary_(PellasXBinarySensorType type, bool value) {
+  PellasXBinarySensor *s = this->binary_sensors_[type];
+  if (s != nullptr && (!s->has_state() || s->state != value))
+    s->publish_state(value);
+}
+
+void PellasX::publish_text_(PellasXTextSensorType type, const std::string &value) {
+  PellasXTextSensor *s = this->text_sensors_[type];
+  if (s != nullptr && s->state != value)
+    s->publish_state(value);
+}
+
+void PellasX::publish_bits_(PellasXTextSensorType type, uint8_t value, int &last) {
+  if (this->text_sensors_[type] == nullptr || (int) value == last)
+    return;
+  last = value;
+  char b[9];
+  for (int i = 0; i < 8; i++)
+    b[i] = (value & (0x80 >> i)) ? '1' : '0';
+  b[8] = '\0';
+  this->text_sensors_[type]->publish_state(b);
+}
+
+// --- Lecture du bus --------------------------------------------------------
 
 void PellasX::read_uart_() {
   uint8_t chunk[128];
@@ -71,7 +108,7 @@ void PellasX::parse_buffer_() {
       continue;
     }
     if (this->buffer_.size() < len)
-      return;  // trame incomplète, on attend la suite
+      return;
 
     const uint8_t *f = this->buffer_.data();
     if (!this->frame_valid_(f, len)) {
@@ -126,95 +163,55 @@ const char *PellasX::phase_name_(uint8_t phase) {
   }
 }
 
-#ifdef USE_BINARY_SENSOR
-void PellasX::publish_bit_(binary_sensor::BinarySensor *s, bool value) {
-  if (s != nullptr && (!s->has_state() || s->state != value))
-    s->publish_state(value);
-}
-#endif
-
-#ifdef USE_TEXT_SENSOR
-void PellasX::publish_bits_(text_sensor::TextSensor *s, uint8_t value, int &last) {
-  if (s == nullptr || (int) value == last)
-    return;
-  last = value;
-  char b[9];
-  for (int i = 0; i < 8; i++)
-    b[i] = (value & (0x80 >> i)) ? '1' : '0';
-  b[8] = '\0';
-  s->publish_state(b);
-}
-#endif
-
 void PellasX::handle_status_(const uint8_t *f) {
   if (this->debug_octets_)
     this->log_octets_(f);
 
-#ifdef USE_SENSOR
   float t_eau = read_f32_(f, OFF_TEMP_EAU);
-  if (this->temp_eau_ != nullptr && plausible_(t_eau, 150.0f))
-    this->temp_eau_->publish_state(t_eau);
+  if (plausible_(t_eau, 150.0f))
+    this->publish_sensor_(SENSOR_TEMP_EAU, t_eau);
 
   float t_ct4 = read_f32_(f, OFF_TEMP_CT4);
-  if (this->temp_ct4_ != nullptr && plausible_(t_ct4, 100.0f))
-    this->temp_ct4_->publish_state(t_ct4);
+  if (plausible_(t_ct4, 100.0f))
+    this->publish_sensor_(SENSOR_TEMP_CT4, t_ct4);
 
   float puissance = read_f32_(f, OFF_PUISSANCE);
-  if (this->puissance_ != nullptr && plausible_(puissance, 1000.0f))
-    this->puissance_->publish_state(puissance);
+  if (plausible_(puissance, 1000.0f))
+    this->publish_sensor_(SENSOR_PUISSANCE, puissance);
 
-  if (this->ventilateur_ != nullptr)
-    this->ventilateur_->publish_state((float) f[OFF_VENTILATEUR]);
-#endif
+  this->publish_sensor_(SENSOR_VENTILATEUR, (float) f[OFF_VENTILATEUR]);
 
   float flamme = read_f32_(f, OFF_FLAMME);
   if (plausible_(flamme, 500.0f)) {
-#ifdef USE_SENSOR
-    if (this->flamme_ != nullptr)
-      this->flamme_->publish_state(flamme);
-#endif
-#ifdef USE_TEXT_SENSOR
-    if (this->etat_ != nullptr) {
-      const char *etat = flamme > this->seuil_flamme_ ? "ALLUMÉ" : "ÉTEINT";
-      if (this->etat_->state != etat)
-        this->etat_->publish_state(etat);
-    }
-#endif
+    this->publish_sensor_(SENSOR_FLAMME, flamme);
+    this->publish_text_(TEXT_ETAT, flamme > this->seuil_flamme_ ? "ALLUMÉ" : "ÉTEINT");
   }
 
-  // Sorties : lecture directe des bits de l'octet 41 (décodé le 19/12/2026)
+  // Sorties : lecture directe des bits de l'octet 41
   uint8_t sorties = f[OFF_SORTIES];
   this->vis1_state_ = (sorties & BIT_VIS1) != 0;
-#ifdef USE_BINARY_SENSOR
-  publish_bit_(this->vis1_, this->vis1_state_);
-  publish_bit_(this->vis2_, (sorties & BIT_VIS2) != 0);
-  publish_bit_(this->bougie_, (sorties & BIT_BOUGIE) != 0);
-  publish_bit_(this->ventilateur_marche_, (sorties & BIT_VENTILATEUR) != 0);
-#endif
+  this->publish_binary_(BINARY_VIS1, this->vis1_state_);
+  this->publish_binary_(BINARY_VIS2, (sorties & BIT_VIS2) != 0);
+  this->publish_binary_(BINARY_BOUGIE, (sorties & BIT_BOUGIE) != 0);
+  this->publish_binary_(BINARY_VENTILATEUR, (sorties & BIT_VENTILATEUR) != 0);
 
   uint8_t phase = f[OFF_PHASE];
   if ((int) phase != this->last_phase_) {
     if (this->debug_phase_)
       this->log_phase_dump_(f, phase);
     this->last_phase_ = phase;
-#ifdef USE_TEXT_SENSOR
-    if (this->phase_ != nullptr) {
-      const char *nom = phase_name_(phase);
-      if (nom != nullptr) {
-        this->phase_->publish_state(nom);
-      } else {
-        char b[16];
-        snprintf(b, sizeof(b), "Code %u", phase);
-        this->phase_->publish_state(b);
-      }
+    const char *nom = phase_name_(phase);
+    if (nom != nullptr) {
+      this->publish_text_(TEXT_PHASE, nom);
+    } else {
+      char b[16];
+      snprintf(b, sizeof(b), "Code %u", phase);
+      this->publish_text_(TEXT_PHASE, b);
     }
-#endif
   }
 
-#ifdef USE_TEXT_SENSOR
-  publish_bits_(this->sorties_, sorties, this->last_sorties_);
-  publish_bits_(this->sorties_44_, f[OFF_SORTIES_44], this->last_sorties_44_);
-#endif
+  this->publish_bits_(TEXT_SORTIES, sorties, this->last_sorties_);
+  this->publish_bits_(TEXT_SORTIES_44, f[OFF_SORTIES_44], this->last_sorties_44_);
 }
 
 void PellasX::log_octets_(const uint8_t *f) {
@@ -227,7 +224,6 @@ void PellasX::log_octets_(const uint8_t *f) {
   int p = 0;
   int nb = 0;
   for (size_t i = 5; i < 330; i++) {
-    // On saute les flottants déjà décodés, qui bougent en permanence
     if ((i >= OFF_FLAMME && i <= OFF_TEMP_CT4 + 3) || (i >= OFF_PUISSANCE && i <= OFF_PUISSANCE + 3))
       continue;
     if (f[i] != this->status_snapshot_[i] && p < 180) {
@@ -295,7 +291,6 @@ void PellasX::accumulate_runtime_() {
   uint32_t now = millis();
   uint32_t dt = now - this->last_runtime_tick_;
   this->last_runtime_tick_ = now;
-  // L'intervalle écoulé appartient à l'état courant de la vis, relu à chaque trame
   if (this->vis1_state_ && dt < 5000)
     this->vis1_runtime_ms_ += dt;
 
@@ -310,10 +305,9 @@ void PellasX::save_runtime_() { this->pref_.save(&this->vis1_runtime_ms_); }
 void PellasX::reset_vis1_runtime() {
   this->vis1_runtime_ms_ = 0;
   this->save_runtime_();
-#ifdef USE_SENSOR
-  if (this->vis1_runtime_ != nullptr)
-    this->vis1_runtime_->publish_state(0.0f);
-#endif
+  this->publish_sensor_(SENSOR_VIS1_RUNTIME, 0.0f);
+  this->publish_sensor_(SENSOR_CONSO_KG, 0.0f);
+  this->publish_sensor_(SENSOR_ENERGIE_KWH, 0.0f);
   ESP_LOGI(TAG, "Cumul de marche de la vis 1 remis à zéro");
 }
 
@@ -328,12 +322,15 @@ void PellasX::publish_counters_() {
   if (now - this->last_publish_ < this->publish_interval_)
     return;
   this->last_publish_ = now;
-#ifdef USE_SENSOR
-  if (this->trames_ != nullptr)
-    this->trames_->publish_state((float) this->frame_count_);
-  if (this->vis1_runtime_ != nullptr)
-    this->vis1_runtime_->publish_state(this->vis1_runtime_ms_ / 1000.0f);
-#endif
+
+  this->publish_sensor_(SENSOR_TRAMES, (float) this->frame_count_);
+
+  float heures = this->vis1_runtime_ms_ / 3600000.0f;
+  float kg = heures * this->debit_vis1_;
+  this->publish_sensor_(SENSOR_VIS1_RUNTIME, this->vis1_runtime_ms_ / 1000.0f);
+  this->publish_sensor_(SENSOR_CONSO_KG, kg);
+  this->publish_sensor_(SENSOR_ENERGIE_KWH, kg * this->pci_);
+  this->publish_sensor_(SENSOR_DEBIT_INSTANTANE, this->vis1_state_ ? this->debit_vis1_ : 0.0f);
 }
 
 }  // namespace pellas_x

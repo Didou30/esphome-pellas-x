@@ -3,15 +3,31 @@
 Décode le bus RS485 (protocole Plum ecoNET) d'un brûleur à granulés Pellas X,
 en écoute seule : le composant ne transmet jamais rien.
 
-## Installation
+## Structure
 
-Copie le dossier `components/pellas_x/` à côté de ton fichier YAML, puis :
+```
+components/pellas_x/
+├── __init__.py            composant principal (concentrateur)
+├── pellas_x.h/.cpp
+├── sensor/                PellasXSensor
+├── binary_sensor/         PellasXBinarySensor
+├── text_sensor/           PellasXTextSensor
+├── number/                PellasXDebitNumber
+└── button/                PellasXResetButton
+```
+
+Chaque entité dérive de `Parented<PellasX>` : elle connaît son concentrateur,
+et le concentrateur lui pousse ses valeurs. Une entité se déclare dans sa
+plateforme habituelle, avec `platform: pellas_x` et un `type:`.
+
+## Installation
 
 ```yaml
 external_components:
   - source:
-      type: local
-      path: components
+      type: git
+      url: https://github.com/Didou30/esphome-pellas-x
+      ref: main
     components: [pellas_x]
 ```
 
@@ -25,58 +41,63 @@ uart:
   baud_rate: 115200
 
 pellas_x:
+  id: bruleur
   uart_id: uart_bruleur
-  temp_eau:
+
+sensor:
+  - platform: pellas_x
+    type: temp_eau
     name: "T° eau brûleur"
-  vis1:
+
+binary_sensor:
+  - platform: pellas_x
+    type: vis1
     name: "Vis 1"
 ```
 
-### Options
+Les entités trouvent leur concentrateur toutes seules s'il n'y en a qu'un.
+Avec plusieurs, précise `pellas_x_id:`.
+
+### Options du concentrateur
 
 | Option | Défaut | Rôle |
 |---|---|---|
 | `seuil_flamme` | `30` | seuil en % au-dessus duquel l'état passe à ALLUMÉ |
+| `pci` | `4.8` | pouvoir calorifique des granulés, en kWh/kg |
 | `publish_interval` | `5s` | cadence de publication des compteurs |
-| `debug_octets` | `false` | journalise les octets de la trame d'état qui changent, pour continuer le décodage |
-| `debug_phase` | `false` | vide `f[30..69]` et `f[240..263]` en hexadécimal à chaque changement de phase |
+| `debug_octets` | `false` | journalise les octets de la trame d'état qui changent |
+| `debug_phase` | `false` | vide `f[30..69]` et `f[240..263]` à chaque changement de phase |
 
-### Entités
+### Types d'entités
 
-Capteurs : `temp_eau`, `temp_ct4`, `flamme`, `puissance`, `ventilateur` (%),
-`trames`, `vis1_runtime` (secondes, sauvegardé en flash).
+`sensor` : `temp_eau`, `temp_ct4`, `flamme`, `puissance`, `ventilateur`,
+`trames`, `vis1_runtime`, `conso_kg`, `energie_kwh`, `debit_instantane`.
 
-Capteurs binaires : `vis1`, `vis2`, `bougie`, `ventilateur_marche`.
+`binary_sensor` : `vis1`, `vis2`, `bougie`, `ventilateur`.
 
-Capteurs de texte : `phase`, `sorties` (octet 41), `sorties_44`, `etat`.
+`text_sensor` : `phase`, `sorties` (octet 41), `sorties_44`, `etat`.
 
-Toutes sont optionnelles : seules celles déclarées sont créées.
+`number` : le débit de la vis 1 en kg/h, sauvegardé en flash. Le concentrateur
+le relit pour calculer `conso_kg` et `energie_kwh`, donc plus aucune lambda
+n'est nécessaire dans le YAML.
 
-### Déclencheurs
+`button` : remise à zéro du cumul de marche de la vis 1.
+
+### Déclencheurs et action
 
 ```yaml
+pellas_x:
   on_parameter_change:
     - logger.log:
         format: "idx %u : %u -> %u"
         args: [index, ancienne, nouvelle]
-
   on_screen_write:
     - logger.log:
         format: "écran écrit idx %u = %u"
         args: [index, valeur]
 ```
 
-`on_parameter_change` se déclenche pour chaque paramètre modifié entre deux
-lectures de la table des 255 paramètres. `on_screen_write` se déclenche quand
-l'écran envoie une commande d'écriture (0x70).
-
-### Action
-
-```yaml
-  - pellas_x.reset_vis1_runtime
-```
-
-Remet à zéro le cumul de marche de la vis 1.
+L'action `pellas_x.reset_vis1_runtime` fait la même chose que le bouton.
 
 ## Trames décodées
 
@@ -88,7 +109,7 @@ Remet à zéro le cumul de marche de la vis 1.
 
 ## Octet 41 : les sorties
 
-Décodé le 19 et 20 décembre 2026 par recoupement des logs et de l'écran.
+Décodé les 19 et 20 décembre 2026 par recoupement des logs et de l'écran.
 
 | Bit | Sortie |
 |---|---|
@@ -98,7 +119,7 @@ Décodé le 19 et 20 décembre 2026 par recoupement des logs et de l'écran.
 | `0x10` | bougie, résistance d'allumage |
 
 Le bit `0x08` de l'octet 44 recopie la vis 2. L'octet 44 reste publiable par
-`sorties_44` pour comparaison.
+le type `sorties_44` pour comparaison.
 
 ## Phases connues
 

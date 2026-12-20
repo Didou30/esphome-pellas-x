@@ -3,49 +3,77 @@
 #include <vector>
 #include "esphome/core/component.h"
 #include "esphome/core/automation.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/preferences.h"
 #include "esphome/components/uart/uart.h"
-#ifdef USE_SENSOR
-#include "esphome/components/sensor/sensor.h"
-#endif
-#ifdef USE_BINARY_SENSOR
-#include "esphome/components/binary_sensor/binary_sensor.h"
-#endif
-#ifdef USE_TEXT_SENSOR
-#include "esphome/components/text_sensor/text_sensor.h"
-#endif
 
 namespace esphome {
 namespace pellas_x {
 
-// Trame Plum ecoNET : 0x68 | longueur LE16 | ... | XOR8 | 0x16
+// --- Trame Plum ecoNET : 0x68 | longueur LE16 | ... | XOR8 | 0x16 -----------
 static const uint8_t FRAME_START = 0x68;
 static const uint8_t FRAME_END = 0x16;
 static const uint16_t FRAME_MIN = 10;
 static const uint16_t FRAME_MAX = 1000;
 static const uint16_t BUFFER_MAX = 2048;
 
-static const uint16_t STATUS_LEN = 332;   // trame d'état du régulateur
-static const uint16_t PARAM_LEN = 777;    // table des 255 paramètres
+static const uint16_t STATUS_LEN = 332;
+static const uint16_t PARAM_LEN = 777;
 static const uint8_t PARAM_COUNT = 255;
-static const uint16_t PARAM_OFFSET = 10;  // premier octet de la table
+static const uint16_t PARAM_OFFSET = 10;
 
-// Offsets décodés par observation sur une carte R.Control Touch
-static const size_t OFF_PHASE = 40;        // code de phase
-static const size_t OFF_SORTIES = 41;      // bits des sorties (vis, bougie, ventilateur)
-static const size_t OFF_SORTIES_44 = 44;   // recopie partielle, conservée pour comparaison
-static const size_t OFF_FLAMME = 89;       // float
-static const size_t OFF_TEMP_EAU = 93;     // float
-static const size_t OFF_TEMP_CT4 = 97;     // float, sonde CT4 du brûleur
-static const size_t OFF_VENTILATEUR = 248; // octet, pourcentage
-static const size_t OFF_PUISSANCE = 260;   // float
+// --- Offsets décodés par observation sur une carte R.Control Touch ----------
+static const size_t OFF_PHASE = 40;
+static const size_t OFF_SORTIES = 41;
+static const size_t OFF_SORTIES_44 = 44;
+static const size_t OFF_FLAMME = 89;
+static const size_t OFF_TEMP_EAU = 93;
+static const size_t OFF_TEMP_CT4 = 97;
+static const size_t OFF_VENTILATEUR = 248;
+static const size_t OFF_PUISSANCE = 260;
 
-// Bits de l'octet 41
+// --- Bits de l'octet 41 (décodés les 19 et 20/12/2026) ---------------------
 static const uint8_t BIT_VENTILATEUR = 0x01;
 static const uint8_t BIT_VIS1 = 0x02;
 static const uint8_t BIT_VIS2 = 0x04;
 static const uint8_t BIT_BOUGIE = 0x10;
 
+enum PellasXSensorType : uint8_t {
+  SENSOR_TEMP_EAU = 0,
+  SENSOR_TEMP_CT4,
+  SENSOR_FLAMME,
+  SENSOR_PUISSANCE,
+  SENSOR_VENTILATEUR,
+  SENSOR_TRAMES,
+  SENSOR_VIS1_RUNTIME,
+  SENSOR_CONSO_KG,
+  SENSOR_ENERGIE_KWH,
+  SENSOR_DEBIT_INSTANTANE,
+  SENSOR_TYPE_COUNT,
+};
+
+enum PellasXBinarySensorType : uint8_t {
+  BINARY_VIS1 = 0,
+  BINARY_VIS2,
+  BINARY_BOUGIE,
+  BINARY_VENTILATEUR,
+  BINARY_TYPE_COUNT,
+};
+
+enum PellasXTextSensorType : uint8_t {
+  TEXT_PHASE = 0,
+  TEXT_SORTIES,
+  TEXT_SORTIES_44,
+  TEXT_ETAT,
+  TEXT_TYPE_COUNT,
+};
+
+class PellasXSensor;
+class PellasXBinarySensor;
+class PellasXTextSensor;
+
+/// Écoute le bus RS485 du brûleur et distribue les valeurs aux entités filles.
+/// Le composant ne transmet jamais rien sur le bus.
 class PellasX : public Component, public uart::UARTDevice {
  public:
   void setup() override;
@@ -53,32 +81,18 @@ class PellasX : public Component, public uart::UARTDevice {
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::DATA; }
 
-#ifdef USE_SENSOR
-  void set_temp_eau(sensor::Sensor *s) { this->temp_eau_ = s; }
-  void set_temp_ct4(sensor::Sensor *s) { this->temp_ct4_ = s; }
-  void set_flamme(sensor::Sensor *s) { this->flamme_ = s; }
-  void set_puissance(sensor::Sensor *s) { this->puissance_ = s; }
-  void set_ventilateur(sensor::Sensor *s) { this->ventilateur_ = s; }
-  void set_trames(sensor::Sensor *s) { this->trames_ = s; }
-  void set_vis1_runtime(sensor::Sensor *s) { this->vis1_runtime_ = s; }
-#endif
-#ifdef USE_BINARY_SENSOR
-  void set_vis1(binary_sensor::BinarySensor *s) { this->vis1_ = s; }
-  void set_vis2(binary_sensor::BinarySensor *s) { this->vis2_ = s; }
-  void set_bougie(binary_sensor::BinarySensor *s) { this->bougie_ = s; }
-  void set_ventilateur_marche(binary_sensor::BinarySensor *s) { this->ventilateur_marche_ = s; }
-#endif
-#ifdef USE_TEXT_SENSOR
-  void set_phase(text_sensor::TextSensor *s) { this->phase_ = s; }
-  void set_sorties(text_sensor::TextSensor *s) { this->sorties_ = s; }
-  void set_sorties_44(text_sensor::TextSensor *s) { this->sorties_44_ = s; }
-  void set_etat(text_sensor::TextSensor *s) { this->etat_ = s; }
-#endif
+  void set_sensor(PellasXSensorType type, PellasXSensor *s) { this->sensors_[type] = s; }
+  void set_binary_sensor(PellasXBinarySensorType type, PellasXBinarySensor *s) { this->binary_sensors_[type] = s; }
+  void set_text_sensor(PellasXTextSensorType type, PellasXTextSensor *s) { this->text_sensors_[type] = s; }
 
   void set_seuil_flamme(float v) { this->seuil_flamme_ = v; }
+  void set_pci(float v) { this->pci_ = v; }
   void set_publish_interval(uint32_t ms) { this->publish_interval_ = ms; }
   void set_debug_octets(bool v) { this->debug_octets_ = v; }
   void set_debug_phase(bool v) { this->debug_phase_ = v; }
+
+  void set_debit_vis1(float kg_h) { this->debit_vis1_ = kg_h; }
+  float get_debit_vis1() const { return this->debit_vis1_; }
 
   void add_on_parameter_change_callback(std::function<void(uint8_t, uint8_t, uint8_t)> &&cb) {
     this->parameter_change_callback_.add(std::move(cb));
@@ -105,15 +119,15 @@ class PellasX : public Component, public uart::UARTDevice {
   void accumulate_runtime_();
   void publish_counters_();
   void save_runtime_();
+
+  void publish_sensor_(PellasXSensorType type, float value);
+  void publish_binary_(PellasXBinarySensorType type, bool value);
+  void publish_text_(PellasXTextSensorType type, const std::string &value);
+  void publish_bits_(PellasXTextSensorType type, uint8_t value, int &last);
+
   static float read_f32_(const uint8_t *f, size_t offset);
   static bool plausible_(float v, float limit);
   static const char *phase_name_(uint8_t phase);
-#ifdef USE_BINARY_SENSOR
-  static void publish_bit_(binary_sensor::BinarySensor *s, bool value);
-#endif
-#ifdef USE_TEXT_SENSOR
-  static void publish_bits_(text_sensor::TextSensor *s, uint8_t value, int &last);
-#endif
 
   std::vector<uint8_t> buffer_;
   std::vector<uint8_t> param_snapshot_;
@@ -132,6 +146,8 @@ class PellasX : public Component, public uart::UARTDevice {
   bool vis1_state_{false};
 
   float seuil_flamme_{30.0f};
+  float pci_{4.8f};
+  float debit_vis1_{2.5f};
   uint32_t publish_interval_{5000};
   bool debug_octets_{false};
   bool debug_phase_{false};
@@ -141,27 +157,9 @@ class PellasX : public Component, public uart::UARTDevice {
   CallbackManager<void(uint8_t, uint8_t, uint8_t)> parameter_change_callback_{};
   CallbackManager<void(uint8_t, uint8_t)> screen_write_callback_{};
 
-#ifdef USE_SENSOR
-  sensor::Sensor *temp_eau_{nullptr};
-  sensor::Sensor *temp_ct4_{nullptr};
-  sensor::Sensor *flamme_{nullptr};
-  sensor::Sensor *puissance_{nullptr};
-  sensor::Sensor *ventilateur_{nullptr};
-  sensor::Sensor *trames_{nullptr};
-  sensor::Sensor *vis1_runtime_{nullptr};
-#endif
-#ifdef USE_BINARY_SENSOR
-  binary_sensor::BinarySensor *vis1_{nullptr};
-  binary_sensor::BinarySensor *vis2_{nullptr};
-  binary_sensor::BinarySensor *bougie_{nullptr};
-  binary_sensor::BinarySensor *ventilateur_marche_{nullptr};
-#endif
-#ifdef USE_TEXT_SENSOR
-  text_sensor::TextSensor *phase_{nullptr};
-  text_sensor::TextSensor *sorties_{nullptr};
-  text_sensor::TextSensor *sorties_44_{nullptr};
-  text_sensor::TextSensor *etat_{nullptr};
-#endif
+  PellasXSensor *sensors_[SENSOR_TYPE_COUNT]{};
+  PellasXBinarySensor *binary_sensors_[BINARY_TYPE_COUNT]{};
+  PellasXTextSensor *text_sensors_[TEXT_TYPE_COUNT]{};
 };
 
 class ParameterChangeTrigger : public Trigger<uint8_t, uint8_t, uint8_t> {
@@ -179,13 +177,9 @@ class ScreenWriteTrigger : public Trigger<uint8_t, uint8_t> {
   }
 };
 
-template<typename... Ts> class ResetRuntimeAction : public Action<Ts...> {
+template<typename... Ts> class ResetRuntimeAction : public Action<Ts...>, public Parented<PellasX> {
  public:
-  explicit ResetRuntimeAction(PellasX *parent) : parent_(parent) {}
   void play(Ts... x) override { this->parent_->reset_vis1_runtime(); }
-
- protected:
-  PellasX *parent_;
 };
 
 }  // namespace pellas_x
